@@ -1,0 +1,324 @@
+import {
+  extractionOutputSchema,
+  type Claim,
+  type ExtractedClaimDraft,
+  type NormalizedTranscript,
+  type NormalizedTurn,
+  type Polarity,
+} from '@/lib/schemas';
+import {
+  buildExtractionPrompt,
+  EXTRACTION_SYSTEM_PROMPT,
+} from '@/lib/llm/prompts';
+import { generateStructuredOutput } from '@/lib/llm/structured';
+import { hasConfiguredAnalysisModel } from '@/lib/llm/model';
+import { chunkTurns, dedupeClaims, estimateTokenCount } from '@/lib/utils/chunking';
+import { extractHedges } from '@/lib/utils/hedging';
+import { tokenize } from '@/lib/utils/overlap';
+import { inferSpecificity } from '@/lib/utils/specificity';
+
+const TOKEN_BUDGET = 12_000;
+const SELF_CORRECTION_PATTERNS = [
+  'might have done both',
+  "i don't remember exactly",
+  'i do not remember exactly',
+  "i didn't say",
+  'i did not say',
+  'could have',
+];
+
+const TOPIC_RULES = [
+  {
+    topic: 'whereabouts',
+    pattern:
+      /\b(home|evening|night|grocer|pizza|parking lot|went out|alone|neighbor|waved)\b/i,
+  },
+  {
+    topic: 'sleep timeline',
+    pattern: /\b(sleep|midnight|10:30|10pm|late)\b/i,
+  },
+  {
+    topic: 'warehouse visit',
+    pattern: /\b(hargrove|warehouse|part of town|general area|driven through)\b/i,
+  },
+  {
+    topic: 'daniel cho acquaintance',
+    pattern:
+      /\b(daniel cho|mutual friends|heard of him|knew of him|met him)\b/i,
+  },
+  {
+    topic: 'vehicle ownership',
+    pattern: /\b(honda|civic|sold it|own)\b/i,
+  },
+];
+
+const ENTITY_BLACKLIST = new Set([
+  'A',
+  'And',
+  'Deposition',
+  'Did',
+  'Have',
+  'Had',
+  'I',
+  'It',
+  'March',
+  'November',
+  'No',
+  'Portland',
+  'Q',
+  'September',
+  'The',
+  'What',
+  'Where',
+  'Who',
+]);
+
+type ExtractionResult = {
+  claims: Claim[];
+  degradedModes: string[];
+};
+
+function extractTimeRefs(text: string): string[] {
+  return Array.from(
+    text.matchAll(/\b(\d{1,2}(?::\d{2})?\s?(?:am|pm)?|midnight|noon)\b/gi),
+  ).map((match) => match[0]);
+}
+
+function extractEntities(text: string): string[] {
+  const matches = Array.from(
+    text.matchAll(/\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*)\b/g),
+  ).map((match) => match[1].trim());
+
+  return [...new Set(matches.filter((entity) => !ENTITY_BLACKLIST.has(entity)))];
+}
+
+function extractSelfCorrectionSignals(text: string): string[] {
+  const normalized = text.toLowerCase();
+  return SELF_CORRECTION_PATTERNS.filter((pattern) => normalized.includes(pattern));
+}
+
+function inferPolarity(text: string): Polarity {
+  const normalized = text.toLowerCase();
+
+  if (
+    /\b(no|never|not|didn't|did not|don't|do not|haven't|have not|nothing)\b/.test(
+      normalized,
+    )
+  ) {
+    return 'deny';
+  }
+
+  if (/\b(maybe|might|i think|around|about|possibly)\b/.test(normalized)) {
+    return 'uncertain';
+  }
+
+  return 'affirm';
+}
+
+function inferTopic(question: string, answerText: string): string {
+  const combined = `${question} ${answerText}`;
+  const directMatch = TOPIC_RULES.find((rule) => rule.pattern.test(combined));
+
+  if (directMatch) {
+    return directMatch.topic;
+  }
+
+  const keywords = tokenize(combined).slice(0, 3);
+  return keywords.length > 0 ? keywords.join(' ') : 'general testimony';
+}
+
+function buildKeywords(question: string, answerText: string, topic: string): string[] {
+  return [...new Set(tokenize(`${question} ${answerText} ${topic}`))].slice(0, 8);
+}
+
+function expandShortAnswer(question: string, sentence: string): string {
+  const normalized = sentence.trim().toLowerCase().replace(/[.!?]+$/g, '');
+  if (normalized === 'no' || normalized === 'no, never' || normalized === 'yes') {
+    return `${question.replace(/[?]+$/g, '')}: ${normalized}`;
+  }
+
+  return sentence.trim();
+}
+
+function sentenceSplit(answer: string): string[] {
+  return answer
+    .split(/(?<=[.!?])\s+/)
+    .map((segment) => segment.trim())
+    .filter(Boolean);
+}
+
+function mapDraftToClaim(
+  transcript: NormalizedTranscript,
+  draft: ExtractedClaimDraft,
+  index: number,
+): Claim | null {
+  const turn = transcript.turns.find((candidate) => candidate.turnIndex === draft.turnIndex);
+  if (!turn) {
+    return null;
+  }
+
+  return {
+    id: `${transcript.depositionId}-${draft.turnIndex}-${index}`,
+    depositionId: transcript.depositionId,
+    turnIndex: draft.turnIndex,
+    question: turn.question,
+    answerExcerpt: draft.answerExcerpt,
+    claimText: draft.claimText,
+    topic: draft.topic,
+    entities: [...new Set(draft.entities)],
+    timeRefs: [...new Set(draft.timeRefs)],
+    polarity: draft.polarity,
+    specificity: draft.specificity,
+    hedges: [...new Set(draft.hedges)],
+    selfCorrectionSignals: [...new Set(draft.selfCorrectionSignals)],
+    keywords: [...new Set(draft.keywords)],
+  };
+}
+
+function buildHeuristicClaim(
+  transcript: NormalizedTranscript,
+  turn: NormalizedTurn,
+  sentence: string,
+  index: number,
+): Claim {
+  const expandedText = expandShortAnswer(turn.question, sentence);
+  const topic = inferTopic(turn.question, expandedText);
+
+  return {
+    id: `${transcript.depositionId}-${turn.turnIndex}-${index}`,
+    depositionId: transcript.depositionId,
+    turnIndex: turn.turnIndex,
+    question: turn.question,
+    answerExcerpt: expandedText.slice(0, 220),
+    claimText: expandedText,
+    topic,
+    entities: extractEntities(`${turn.question} ${expandedText}`),
+    timeRefs: extractTimeRefs(expandedText),
+    polarity: inferPolarity(expandedText),
+    specificity: inferSpecificity(expandedText),
+    hedges: extractHedges(expandedText),
+    selfCorrectionSignals: extractSelfCorrectionSignals(expandedText),
+    keywords: buildKeywords(turn.question, expandedText, topic),
+  };
+}
+
+function heuristicExtractClaims(transcript: NormalizedTranscript): Claim[] {
+  const claims: Claim[] = [];
+
+  transcript.turns.forEach((turn) => {
+    const sentences = sentenceSplit(turn.answer);
+    const targets = sentences.length > 0 ? sentences : [turn.answer];
+
+    targets.forEach((sentence, index) => {
+      const trimmed = sentence.trim();
+      if (trimmed.length < 3) {
+        return;
+      }
+
+      claims.push(buildHeuristicClaim(transcript, turn, trimmed, index));
+    });
+  });
+
+  return claims;
+}
+
+function guardTurnChunks(turns: NormalizedTurn[]): {
+  chunks: NormalizedTurn[][];
+  tokenGuardTriggered: boolean;
+} {
+  const pending = chunkTurns(turns);
+  const guarded: NormalizedTurn[][] = [];
+  let tokenGuardTriggered = false;
+
+  while (pending.length > 0) {
+    const chunk = pending.shift();
+    if (!chunk) {
+      continue;
+    }
+
+    const serialized = chunk
+      .map((turn) => `${turn.turnIndex}\n${turn.question}\n${turn.answer}`)
+      .join('\n');
+
+    if (estimateTokenCount(serialized) > TOKEN_BUDGET && chunk.length > 1) {
+      tokenGuardTriggered = true;
+      const splitIndex = Math.ceil(chunk.length / 2);
+      pending.unshift(chunk.slice(splitIndex), chunk.slice(0, splitIndex));
+      continue;
+    }
+
+    guarded.push(chunk);
+  }
+
+  return { chunks: guarded, tokenGuardTriggered };
+}
+
+async function extractChunkWithLlm(
+  transcript: NormalizedTranscript,
+  turns: NormalizedTurn[],
+): Promise<{ claims: Claim[]; repaired: boolean }> {
+  const { output, repaired } = await generateStructuredOutput({
+    schema: extractionOutputSchema,
+    system: EXTRACTION_SYSTEM_PROMPT,
+    prompt: buildExtractionPrompt(transcript, turns),
+    name: 'deposition_claims',
+    description: 'Atomic factual claims extracted from a deposition chunk.',
+    temperature: 0.1,
+  });
+
+  const claims = output.claims
+    .map((draft, index) => mapDraftToClaim(transcript, draft, index))
+    .filter((claim): claim is Claim => claim !== null);
+
+  return { claims, repaired };
+}
+
+export async function extractClaims(
+  transcript: NormalizedTranscript,
+): Promise<ExtractionResult> {
+  const degradedModes = [...transcript.degradedModes];
+  const { chunks, tokenGuardTriggered } = guardTurnChunks(transcript.turns);
+
+  if (tokenGuardTriggered) {
+    degradedModes.push(
+      `extractor-${transcript.depositionId.toLowerCase()}-token-guard`,
+    );
+  }
+
+  if (!hasConfiguredAnalysisModel()) {
+    degradedModes.push(
+      `extractor-${transcript.depositionId.toLowerCase()}-heuristic-fallback`,
+    );
+    return {
+      claims: dedupeClaims(heuristicExtractClaims(transcript)),
+      degradedModes: [...new Set(degradedModes)],
+    };
+  }
+
+  const llmClaims: Claim[] = [];
+
+  for (const chunk of chunks) {
+    try {
+      const { claims, repaired } = await extractChunkWithLlm(transcript, chunk);
+      if (repaired) {
+        degradedModes.push(
+          `extractor-${transcript.depositionId.toLowerCase()}-repair-pass`,
+        );
+      }
+      llmClaims.push(...claims);
+    } catch (error) {
+      degradedModes.push(
+        `extractor-${transcript.depositionId.toLowerCase()}-heuristic-fallback`,
+      );
+      return {
+        claims: dedupeClaims(heuristicExtractClaims(transcript)),
+        degradedModes: [...new Set(degradedModes)],
+      };
+    }
+  }
+
+  return {
+    claims: dedupeClaims(llmClaims),
+    degradedModes: [...new Set(degradedModes)],
+  };
+}
