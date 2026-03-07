@@ -10,7 +10,11 @@ export const PIPELINE_STAGE_IDS = [
 
 export type PipelineStageId = (typeof PIPELINE_STAGE_IDS)[number];
 export type PipelineStageState = 'pending' | 'active' | 'completed' | 'failed';
-export type PipelineLogLevel = 'info' | 'warn' | 'error';
+export type PipelineLogLevel = 'debug' | 'info' | 'warn' | 'error';
+export type PipelineLogger = (
+  level: PipelineLogLevel,
+  message: string,
+) => Promise<void> | void;
 
 export type PipelineStageProgress = Record<
   PipelineStageId,

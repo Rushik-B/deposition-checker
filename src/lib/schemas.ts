@@ -38,6 +38,7 @@ export const claimSchema = z.object({
   topic: z.string(),
   entities: z.array(z.string()),
   timeRefs: z.array(z.string()),
+  dateRefs: z.array(z.string()),
   polarity: polaritySchema,
   specificity: specificitySchema,
   hedges: z.array(z.string()),
@@ -49,6 +50,10 @@ export const extractedClaimDraftSchema = claimSchema.omit({
   id: true,
   depositionId: true,
   question: true,
+}).extend({
+  // dateRefs is optional in LLM output — extractor always re-derives them
+  // deterministically from the question + claim text as a safety net.
+  dateRefs: z.array(z.string()).optional(),
 });
 
 export const extractionOutputSchema = z.object({
@@ -107,6 +112,10 @@ export const scoreBreakdownSchema = z.object({
     contribution: z.number(),
   }),
   depositionGapPenalty: z.object({
+    signal: z.number(),
+    contribution: z.number(),
+  }),
+  asymmetricSpecificityPenalty: z.object({
     signal: z.number(),
     contribution: z.number(),
   }),

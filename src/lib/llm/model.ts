@@ -3,14 +3,20 @@ import { google } from '@ai-sdk/google';
 
 export type LlmProvider = 'gemini' | 'anthropic';
 
-const DEFAULT_GEMINI_MODEL = 'gemini-2.5-pro';
-const DEFAULT_GEMINI_TRANSCRIPTION_MODEL = 'gemini-2.5-flash';
+const DEFAULT_GEMINI_MODEL = 'gemini-3.1-flash-lite-preview';
+const DEFAULT_GEMINI_TRANSCRIPTION_MODEL = 'gemini-3.1-flash-preview';
 const DEFAULT_ANTHROPIC_MODEL = 'claude-sonnet-4-5';
 
 export function getProvider(): LlmProvider {
   return process.env.LLM_PROVIDER?.toLowerCase() === 'anthropic'
     ? 'anthropic'
     : 'gemini';
+}
+
+export function getAnalysisModelId(provider = getProvider()): string {
+  return provider === 'anthropic'
+    ? process.env.ANTHROPIC_MODEL ?? DEFAULT_ANTHROPIC_MODEL
+    : process.env.GEMINI_MODEL ?? DEFAULT_GEMINI_MODEL;
 }
 
 export function hasConfiguredAnalysisModel(provider = getProvider()): boolean {
@@ -35,4 +41,8 @@ export function getTranscriptionModel() {
   return google(
     process.env.GEMINI_TRANSCRIPTION_MODEL ?? DEFAULT_GEMINI_TRANSCRIPTION_MODEL,
   );
+}
+
+export function getTranscriptionModelId(): string {
+  return process.env.GEMINI_TRANSCRIPTION_MODEL ?? DEFAULT_GEMINI_TRANSCRIPTION_MODEL;
 }

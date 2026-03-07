@@ -116,6 +116,7 @@ function formatContradiction(
     `- Hedge penalty: ${breakdown.hedgePenalty.contribution.toFixed(2)} (signal ${breakdown.hedgePenalty.signal.toFixed(2)})`,
     `- Self-correction penalty: ${breakdown.selfCorrectionPenalty.contribution.toFixed(2)} (signal ${breakdown.selfCorrectionPenalty.signal.toFixed(2)})`,
     `- Deposition gap penalty: ${breakdown.depositionGapPenalty.contribution.toFixed(2)} (signal ${breakdown.depositionGapPenalty.signal.toFixed(2)})`,
+    `- Asymmetric specificity penalty: ${breakdown.asymmetricSpecificityPenalty.contribution.toFixed(2)} (signal ${breakdown.asymmetricSpecificityPenalty.signal.toFixed(2)})`,
     `- Raw score: ${breakdown.rawScore.toFixed(2)}`,
     `- Final confidence: ${formatPercent(breakdown.confidence)}`,
   ].join('\n');

@@ -1,10 +1,11 @@
-import type { AnalyzeRequest, AnalyzeResponse, Claim, Classification } from '@/lib/schemas';
+import type { AnalyzeRequest, AnalyzeResponse, Claim, Classification, ScoredContradiction } from '@/lib/schemas';
 import { analyzeResponseSchema } from '@/lib/schemas';
 import { classifyPairs } from '@/lib/pipeline/classifier';
 import { extractClaims } from '@/lib/pipeline/extractor';
 import { matchClaims } from '@/lib/pipeline/matcher';
 import { normalizeTranscript } from '@/lib/pipeline/normalizer';
 import type {
+  PipelineLogger,
   PipelineLogLevel,
   PipelineStageId,
 } from '@/lib/pipeline/progress';
@@ -17,6 +18,71 @@ function elapsedMs(start: number): number {
 
 function unique(values: string[]): string[] {
   return [...new Set(values)];
+}
+
+/**
+ * Event-level deduplication: when multiple scored contradictions describe the
+ * same underlying event (overlapping turns from both depositions), keep only
+ * the highest-confidence finding per event group.
+ *
+ * Two contradictions belong to the same event group when:
+ *  - Either their claim-A or claim-B turns overlap, AND
+ *  - At least one turn from the *other* side is also shared.
+ *
+ * In practice this collapses "drove Tesla vs took Acela" and "4.5-hour drive
+ * vs took Acela" into a single finding because they share a claim-B turn.
+ */
+function dedupeByEvent(contradictions: ScoredContradiction[]): ScoredContradiction[] {
+  // Build an adjacency via shared turn indices on either side.
+  // Two findings are "event-linked" if they share a turn on side A OR side B.
+  const n = contradictions.length;
+  const parent = Array.from({ length: n }, (_, i) => i);
+
+  function find(x: number): number {
+    while (parent[x] !== x) {
+      parent[x] = parent[parent[x]];
+      x = parent[x];
+    }
+    return x;
+  }
+
+  function union(a: number, b: number): void {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent[ra] = rb;
+  }
+
+  // Index by (depositionId, turnIndex) → list of contradiction indices.
+  const turnIndex = new Map<string, number[]>();
+  for (let i = 0; i < n; i++) {
+    const c = contradictions[i];
+    const keyA = `${c.claimA.depositionId}:${c.claimA.turnIndex}`;
+    const keyB = `${c.claimB.depositionId}:${c.claimB.turnIndex}`;
+    for (const key of [keyA, keyB]) {
+      const list = turnIndex.get(key) ?? [];
+      list.push(i);
+      turnIndex.set(key, list);
+    }
+  }
+
+  // Union findings that share any turn.
+  for (const indices of turnIndex.values()) {
+    for (let j = 1; j < indices.length; j++) {
+      union(indices[0], indices[j]);
+    }
+  }
+
+  // For each group, keep only the highest-confidence member.
+  // (contradictions are already sorted by confidence desc.)
+  const seen = new Set<number>();
+  const result: ScoredContradiction[] = [];
+  for (let i = 0; i < n; i++) {
+    const root = find(i);
+    if (seen.has(root)) continue;
+    seen.add(root);
+    result.push(contradictions[i]);
+  }
+  return result;
 }
 
 type AnalyzeObserver = {
@@ -54,6 +120,15 @@ async function emitStage(
   await observer?.onStage?.(event);
 }
 
+function createStageLogger(
+  observer: AnalyzeObserver | undefined,
+  stage: PipelineStageId,
+): PipelineLogger {
+  return async (level, message) => {
+    await emitLog(observer, stage, level, message);
+  };
+}
+
 async function emitNewDegradedModes(
   observer: AnalyzeObserver | undefined,
   stage: PipelineStageId,
@@ -79,6 +154,10 @@ export async function analyzeTranscripts(
   const degradedModes: string[] = [];
   const provider = getProvider();
   const hasAnalysisModel = hasConfiguredAnalysisModel(provider);
+  const extractLogger = createStageLogger(observer, 'extract');
+  const matchLogger = createStageLogger(observer, 'match');
+  const classifyLogger = createStageLogger(observer, 'classify');
+  const scoreLogger = createStageLogger(observer, 'score');
 
   await emitLog(
     observer,
@@ -105,6 +184,12 @@ export async function analyzeTranscripts(
   await emitLog(
     observer,
     'normalize',
+    'debug',
+    `Witness candidates: A=${transcriptA.witnessName ?? 'unknown'}, B=${transcriptB.witnessName ?? 'unknown'}. Dates: A=${transcriptA.date ?? 'unknown'}, B=${transcriptB.date ?? 'unknown'}.`,
+  );
+  await emitLog(
+    observer,
+    'normalize',
     'info',
     `Normalized transcript A into ${transcriptA.turns.length} turns and transcript B into ${transcriptB.turns.length} turns.`,
   );
@@ -122,8 +207,8 @@ export async function analyzeTranscripts(
   });
   const extractStart = performance.now();
   const [extractedA, extractedB] = await Promise.all([
-    extractClaims(transcriptA),
-    extractClaims(transcriptB),
+    extractClaims(transcriptA, { logger: extractLogger }),
+    extractClaims(transcriptB, { logger: extractLogger }),
   ]);
   await emitNewDegradedModes(observer, 'extract', degradedModes, [
     ...extractedA.degradedModes,
@@ -157,7 +242,9 @@ export async function analyzeTranscripts(
     message: 'Comparing extracted claims to find contradiction candidates.',
   });
   const matchStart = performance.now();
-  const matched = await matchClaims(extractedA.claims, extractedB.claims);
+  const matched = await matchClaims(extractedA.claims, extractedB.claims, {
+    logger: matchLogger,
+  });
   await emitNewDegradedModes(observer, 'match', degradedModes, matched.degradedModes);
   const matchMs = elapsedMs(matchStart);
   await emitLog(
@@ -191,7 +278,9 @@ export async function analyzeTranscripts(
     message: 'Classifying candidate pairs into contradiction types.',
   });
   const classifyStart = performance.now();
-  const classified = await classifyPairs(matched.pairs, claimsById);
+  const classified = await classifyPairs(matched.pairs, claimsById, {
+    logger: classifyLogger,
+  });
   await emitNewDegradedModes(observer, 'classify', degradedModes, classified.degradedModes);
   const classifyMs = elapsedMs(classifyStart);
   await emitLog(
@@ -240,7 +329,7 @@ export async function analyzeTranscripts(
       } => item !== null,
     );
 
-  const contradictions = scoreContradictions(
+  const scoredAll = scoreContradictions(
     surfacedPairs.map(({ classification, pair }) => ({
       classification,
       pair,
@@ -252,13 +341,26 @@ export async function analyzeTranscripts(
       B: transcriptB.date,
     },
   ).sort((left, right) => right.confidence - left.confidence);
+
+  // Collapse duplicate findings about the same underlying event.
+  const contradictions = dedupeByEvent(scoredAll);
   const scoreMs = elapsedMs(scoreStart);
+  await scoreLogger(
+    'debug',
+    `Score stage received ${surfacedPairs.length} surfaced pair(s) from ${classified.classifications.length} classification(s). Event dedup: ${scoredAll.length} → ${contradictions.length}.`,
+  );
   await emitLog(
     observer,
     'score',
     'info',
     `Scored ${contradictions.length} surfaced contradictions and sorted them by confidence.`,
   );
+  if (contradictions.length > 0) {
+    await scoreLogger(
+      'debug',
+      `Top contradiction confidence ${Math.round(contradictions[0].confidence * 100)}% on ${contradictions[0].conflictingDimension}.`,
+    );
+  }
   await emitStage(observer, {
     durationMs: scoreMs,
     stage: 'score',

@@ -26,6 +26,7 @@ const sampleResults: AnalyzeResponse = {
         topic: 'whereabouts',
         entities: ['Jordan Reed'],
         timeRefs: ['March 14'],
+        dateRefs: ['03-14'],
         polarity: 'affirm',
         specificity: 'exact',
         hedges: [],
@@ -42,6 +43,7 @@ const sampleResults: AnalyzeResponse = {
         topic: 'whereabouts',
         entities: ['Jordan Reed'],
         timeRefs: ['midnight'],
+        dateRefs: [],
         polarity: 'affirm',
         specificity: 'exact',
         hedges: [],
@@ -73,6 +75,10 @@ const sampleResults: AnalyzeResponse = {
         depositionGapPenalty: {
           signal: 0.1,
           contribution: -0.02,
+        },
+        asymmetricSpecificityPenalty: {
+          signal: 0,
+          contribution: 0,
         },
         rawScore: 0.99,
         confidence: 0.91,

@@ -327,6 +327,8 @@ function LogsCard({ logs }: Pick<WorkspaceSidebarProps, 'logs'>) {
                     <Badge
                       className={cn(
                         'font-mono text-[0.65rem]',
+                        entry.level === 'debug' &&
+                          'border-zinc-300 bg-zinc-100 text-zinc-800',
                         entry.level === 'error' &&
                           'border-destructive/20 bg-destructive/10 text-destructive',
                         entry.level === 'warn' &&

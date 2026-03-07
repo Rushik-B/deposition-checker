@@ -14,6 +14,7 @@ function buildClaim(overrides: Partial<Claim> = {}): Claim {
     topic: 'whereabouts',
     entities: ['Marcus Webb'],
     timeRefs: [],
+    dateRefs: [],
     polarity: 'affirm',
     specificity: 'vague',
     hedges: [],

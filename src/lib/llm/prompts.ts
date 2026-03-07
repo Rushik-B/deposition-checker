@@ -10,6 +10,10 @@ A: ${turn.answer}`;
     .join('\n\n');
 }
 
+function formatDateRefs(refs: string[]): string {
+  return refs.length > 0 ? refs.join(', ') : 'none';
+}
+
 export const EXTRACTION_SYSTEM_PROMPT = `You are a precise legal analyst extracting atomic factual claims from deposition testimony.
 
 Rules:
@@ -52,8 +56,10 @@ type MatchBatchInput = CandidatePair & {
 export const MATCHING_SYSTEM_PROMPT = `You are identifying candidate contradictions between two depositions from the same witness.
 
 Rules:
-- Only keep pairs that are materially about the same subject, event, or relationship.
-- Prefer concrete story changes over vague thematic similarity.
+- Only keep pairs that are materially about the SAME specific event, action, or relationship.
+- Pay close attention to the date references. If claimA refers to one calendar date (e.g. May 4th) and claimB refers to a different date (e.g. October 7th), they are almost certainly about different events — REJECT the pair unless there is overwhelming evidence they describe the same thing.
+- Prefer concrete story changes over vague thematic similarity. Two claims about "Travel" on different dates are NOT contradictions.
+- If the deterministic reasons include "date conflict (different calendar dates)", treat that as a strong signal to reject unless entities and context clearly link the same event.
 - False positives can stay in the candidate list if they still need downstream classification.
 - Do not create new pairs. Choose from the provided pair ids only.`;
 
@@ -65,9 +71,15 @@ export function buildMatchingPrompt(batch: MatchBatchInput[]): string {
 - claimA: ${pair.claimA.claimText}
 - claimA topic: ${pair.claimA.topic}
 - claimA question: ${pair.claimA.question}
+- claimA dateRefs: ${formatDateRefs(pair.claimA.dateRefs)}
+- claimA entities: ${pair.claimA.entities.join(', ') || 'none'}
+- claimA polarity: ${pair.claimA.polarity}
 - claimB: ${pair.claimB.claimText}
 - claimB topic: ${pair.claimB.topic}
 - claimB question: ${pair.claimB.question}
+- claimB dateRefs: ${formatDateRefs(pair.claimB.dateRefs)}
+- claimB entities: ${pair.claimB.entities.join(', ') || 'none'}
+- claimB polarity: ${pair.claimB.polarity}
 - deterministic reasons: ${pair.matchReasons.join('; ')}`;
     })
     .join('\n\n');
@@ -79,14 +91,21 @@ ${serialized}
 Return the selected pairs using the exact claimAId and claimBId values you were given.`;
 }
 
-export const CLASSIFICATION_SYSTEM_PROMPT = `You are classifying a candidate contradiction between two depositions.
+export const CLASSIFICATION_SYSTEM_PROMPT = `You are classifying a candidate contradiction between two depositions from the same witness taken at different times.
 
 Rules:
-- DIRECT: the statements directly conflict.
-- INFERENTIAL: both statements could sound plausible in isolation but cannot both be true together.
+- DIRECT: the statements directly conflict on a material fact (who, what, where, when, whether).
+- INFERENTIAL: both statements could sound plausible in isolation but cannot both be true together (e.g. being in two places at once, driving AND taking a train for the same trip).
 - FALSE_POSITIVE: the pair is not a meaningful contradiction after accounting for ambiguity, scope, or ordinary imprecision.
 - Do not assign confidence, severity, or numeric scores.
-- shouldSurface should be true only when the pair is worth showing to a reviewer.`;
+- shouldSurface should be true only when the pair is worth showing to a reviewer.
+
+CRITICAL — Normal memory variance in depositions:
+- Small time discrepancies (roughly 15-30 minutes) where one statement uses approximate language ("around", "about", "maybe", "I think") are NORMAL human memory fuzziness, not contradictions. Classify as FALSE_POSITIVE.
+- Small numeric discrepancies (e.g. "about 12" vs "10 or maybe 14") with hedging language are NORMAL, not contradictions. Classify as FALSE_POSITIVE.
+- Minor sensory details that shift slightly (e.g. "blue folder" vs "dark folder, maybe black or navy") are NORMAL, not contradictions. Classify as FALSE_POSITIVE.
+- Paraphrased quotes that convey the same meaning ("this is a disaster" vs "this is a huge problem") are NORMAL, not contradictions. Classify as FALSE_POSITIVE.
+- Only flag time/number/detail discrepancies as contradictions when the gap is large enough to change the factual meaning or when BOTH statements use exact, confident language.`;
 
 export function buildClassificationPrompt(
   pair: CandidatePair,
@@ -100,6 +119,7 @@ Claim A
 - topic: ${claimA.topic}
 - question: ${claimA.question}
 - answer excerpt: ${claimA.answerExcerpt}
+- dateRefs: ${formatDateRefs(claimA.dateRefs)}
 - polarity: ${claimA.polarity}
 - specificity: ${claimA.specificity}
 - hedges: ${claimA.hedges.join(', ') || 'none'}
@@ -110,6 +130,7 @@ Claim B
 - topic: ${claimB.topic}
 - question: ${claimB.question}
 - answer excerpt: ${claimB.answerExcerpt}
+- dateRefs: ${formatDateRefs(claimB.dateRefs)}
 - polarity: ${claimB.polarity}
 - specificity: ${claimB.specificity}
 - hedges: ${claimB.hedges.join(', ') || 'none'}
@@ -118,5 +139,5 @@ Claim B
 Matching reasons
 - ${pair.matchReasons.join('\n- ')}
 
-Return a short reasoning string and name the primary conflictingDimension, such as whereabouts, time, acquaintance, location scope, or chronology.`;
+Return a short reasoning string and name the primary conflictingDimension, such as whereabouts, time, acquaintance, location scope, receipt of document, mode of transport, presence at event, or chronology.`;
 }

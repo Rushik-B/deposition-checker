@@ -9,8 +9,13 @@ import {
 } from '@/lib/llm/prompts';
 import { generateStructuredOutput } from '@/lib/llm/structured';
 import { hasConfiguredAnalysisModel } from '@/lib/llm/model';
+import type { PipelineLogger } from '@/lib/pipeline/progress';
 import { computeTopicOverlap, jaccard } from '@/lib/utils/overlap';
-import { computeTemporalConflict } from '@/lib/utils/temporal';
+import {
+  computeDateOverlap,
+  computeTemporalConflict,
+  datesConflict,
+} from '@/lib/utils/temporal';
 
 const MATCH_THRESHOLD = 0.15;
 const STRONG_MATCH_THRESHOLD = 0.32;
@@ -42,6 +47,23 @@ function buildReasons(claimA: Claim, claimB: Claim, overlapScore: number): strin
     reasons.push(`shared entities overlap ${entityOverlap.toFixed(2)}`);
   }
 
+  const dateOverlap = computeDateOverlap(claimA, claimB);
+  if (dateOverlap > 0) {
+    reasons.push(`shared date refs`);
+  }
+
+  if (datesConflict(claimA, claimB)) {
+    reasons.push(`date conflict (different calendar dates)`);
+  }
+
+  if (
+    claimA.polarity !== claimB.polarity &&
+    claimA.polarity !== 'uncertain' &&
+    claimB.polarity !== 'uncertain'
+  ) {
+    reasons.push(`polarity opposition (${claimA.polarity} vs ${claimB.polarity})`);
+  }
+
   const timeConflict = computeTemporalConflict(claimA, claimB);
   if (timeConflict > 0) {
     reasons.push(`temporal tension ${timeConflict.toFixed(2)}`);
@@ -59,21 +81,45 @@ function deterministicPrefilter(claimsA: Claim[], claimsB: Claim[]): CandidatePa
       const overlapScore = computeTopicOverlap(claimA, claimB);
       const entityOverlap = jaccard(claimA.entities, claimB.entities);
       const temporalConflict = computeTemporalConflict(claimA, claimB);
+      const dateOverlap = computeDateOverlap(claimA, claimB);
+      const hasPolarityOpposition =
+        claimA.polarity !== claimB.polarity &&
+        claimA.polarity !== 'uncertain' &&
+        claimB.polarity !== 'uncertain';
+
+      // --- Anti-signal: both claims have dates but none overlap. ---
+      // If both claims carry explicit date references that point to different
+      // calendar dates, a shared topic alone is not enough — the claims are
+      // about different events.  We only keep the pair if there is a stronger
+      // signal (entity overlap or polarity flip) that justifies comparison.
+      const dateAntiSignal = datesConflict(claimA, claimB);
+      if (dateAntiSignal && entityOverlap === 0 && !hasPolarityOpposition) {
+        continue;
+      }
+
+      // --- Positive keep signals ---
       const shouldKeep =
         overlapScore >= MATCH_THRESHOLD ||
         entityOverlap > 0 ||
         temporalConflict > 0 ||
+        dateOverlap > 0 ||
+        (hasPolarityOpposition && (entityOverlap > 0 || dateOverlap > 0 || overlapScore >= 0.1)) ||
         claimA.topic === claimB.topic;
 
       if (!shouldKeep) {
         continue;
       }
 
+      // Boost effective score for pairs that share a date ref — these are
+      // about the same event and should rank higher in the candidate list.
+      const dateBoost = dateOverlap > 0 ? 0.25 : 0;
+      const polarityBoost = hasPolarityOpposition ? 0.15 : 0;
+
       candidates.push({
         claimAId: claimA.id,
         claimBId: claimB.id,
         matchReasons: buildReasons(claimA, claimB, overlapScore),
-        overlapScore,
+        overlapScore: Math.min(overlapScore + dateBoost + polarityBoost, 1),
       });
     }
   }
@@ -86,7 +132,10 @@ function deterministicPrefilter(claimsA: Claim[], claimsB: Claim[]): CandidatePa
 function deterministicSelection(candidates: CandidatePair[]): CandidatePair[] {
   return candidates.filter((candidate) => {
     const hasStrongReason = candidate.matchReasons.some((reason) =>
-      reason.includes('shared topic') || reason.includes('shared entities'),
+      reason.includes('shared topic') ||
+      reason.includes('shared entities') ||
+      reason.includes('shared date refs') ||
+      reason.includes('polarity opposition'),
     );
 
     return candidate.overlapScore >= STRONG_MATCH_THRESHOLD || hasStrongReason;
@@ -123,18 +172,35 @@ function dedupePairs(pairs: CandidatePair[]): CandidatePair[] {
 export async function matchClaims(
   claimsA: Claim[],
   claimsB: Claim[],
+  options?: {
+    logger?: PipelineLogger;
+  },
 ): Promise<MatcherResult> {
   const degradedModes: string[] = [];
+  const logger = options?.logger;
   const claimsById = new Map([...claimsA, ...claimsB].map((claim) => [claim.id, claim]));
   const candidates = deterministicPrefilter(claimsA, claimsB);
 
+  await logger?.(
+    'debug',
+    `Prefilter compared ${claimsA.length} claim(s) from A against ${claimsB.length} from B and kept ${candidates.length} candidate pair(s).`,
+  );
+
   if (candidates.length === MAX_MATCH_CANDIDATES) {
     degradedModes.push('matcher-candidate-cap-reached');
+    await logger?.(
+      'warn',
+      `Candidate list hit the cap of ${MAX_MATCH_CANDIDATES}; lower-ranked pairs were dropped before matching.`,
+    );
   }
 
   if (!hasConfiguredAnalysisModel()) {
     degradedModes.push('matcher-deterministic-fallback');
     const pairs = dedupePairs(deterministicSelection(candidates));
+    await logger?.(
+      'warn',
+      `Matcher is running in deterministic fallback mode and kept ${pairs.length} pair(s).`,
+    );
     return {
       pairs,
       degradedModes,
@@ -154,7 +220,12 @@ export async function matchClaims(
     const selected: CandidatePair[] = [];
     let repairedBatchCount = 0;
 
-    for (const batch of batches) {
+    for (const [index, batch] of batches.entries()) {
+      await logger?.(
+        'debug',
+        `Submitting matcher batch ${index + 1}/${batches.length} with ${batch.length} candidate pair(s).`,
+      );
+
       const { output, repaired } = await generateStructuredOutput({
         schema: matchOutputSchema,
         system: MATCHING_SYSTEM_PROMPT,
@@ -184,9 +255,18 @@ export async function matchClaims(
           .map((pair) => pairLookup.get(`${pair.claimAId}__${pair.claimBId}`))
           .filter((pair): pair is CandidatePair => pair !== undefined),
       );
+
+      await logger?.(
+        repaired ? 'debug' : 'info',
+        `Matcher batch ${index + 1}/${batches.length} selected ${output.pairs.length} pair(s)${repaired ? ' after schema repair' : ''}.`,
+      );
     }
 
     const pairs = dedupePairs(selected);
+    await logger?.(
+      'debug',
+      `Matcher deduped ${selected.length} selected pair(s) into ${pairs.length} unique pair(s).`,
+    );
 
     return {
       pairs,
@@ -203,6 +283,10 @@ export async function matchClaims(
   } catch (error) {
     degradedModes.push('matcher-deterministic-fallback');
     const pairs = dedupePairs(deterministicSelection(candidates));
+    await logger?.(
+      'warn',
+      `Matcher batch processing failed, falling back to deterministic selection with ${pairs.length} pair(s).`,
+    );
     return {
       pairs,
       degradedModes,

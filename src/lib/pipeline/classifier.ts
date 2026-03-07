@@ -10,6 +10,7 @@ import {
 } from '@/lib/llm/prompts';
 import { generateStructuredOutput } from '@/lib/llm/structured';
 import { hasConfiguredAnalysisModel } from '@/lib/llm/model';
+import type { PipelineLogger } from '@/lib/pipeline/progress';
 import { computeSelfCorrectionScore } from '@/lib/pipeline/scorer';
 import { computeTopicOverlap } from '@/lib/utils/overlap';
 import { computeTemporalConflict } from '@/lib/utils/temporal';
@@ -172,13 +173,23 @@ async function classifyWithLlm(
 export async function classifyPairs(
   pairs: CandidatePair[],
   claimsById: Map<string, Claim>,
+  options?: {
+    logger?: PipelineLogger;
+  },
 ): Promise<ClassifierResult> {
   const degradedModes: string[] = [];
+  const logger = options?.logger;
+
+  await logger?.('debug', `Classifier received ${pairs.length} candidate pair(s).`);
 
   if (!hasConfiguredAnalysisModel()) {
     degradedModes.push('classifier-heuristic-fallback');
     const classifications = pairs.map((pair) =>
       classifyHeuristically(pair, claimsById.get(pair.claimAId)!, claimsById.get(pair.claimBId)!),
+    );
+    await logger?.(
+      'warn',
+      `Classifier is running in heuristic fallback mode for all ${pairs.length} pair(s).`,
     );
 
     return {
@@ -199,7 +210,7 @@ export async function classifyPairs(
   let repairedCount = 0;
 
   const settled = await Promise.all(
-    pairs.map(async (pair) => {
+    pairs.map(async (pair, index) => {
       const claimA = claimsById.get(pair.claimAId)!;
       const claimB = claimsById.get(pair.claimBId)!;
 
@@ -209,11 +220,20 @@ export async function classifyPairs(
           repairedCount += 1;
           degradedModes.push('classifier-repair-pass');
         }
+        await logger?.(
+          result.repaired ? 'debug' : 'info',
+          `Classifier processed pair ${index + 1}/${pairs.length} as ${result.classification.type}${result.repaired ? ' after schema repair' : ''}.`,
+        );
         return result.classification;
       } catch {
         fallbackCount += 1;
+        const classification = classifyHeuristically(pair, claimA, claimB);
+        await logger?.(
+          'warn',
+          `Classifier pair ${index + 1}/${pairs.length} failed over to heuristic mode and resolved as ${classification.type}.`,
+        );
         return {
-          ...classifyHeuristically(pair, claimA, claimB),
+          ...classification,
         };
       }
     }),
@@ -226,6 +246,11 @@ export async function classifyPairs(
   if (fallbackCount > 0) {
     degradedModes.push('classifier-heuristic-fallback');
   }
+
+  await logger?.(
+    'debug',
+    `Classifier finished with ${repairedCount} repair(s), ${fallbackCount} heuristic fallback(s), and ${classifications.filter((item) => item.shouldSurface).length} surfaced classification(s).`,
+  );
 
   return {
     classifications,

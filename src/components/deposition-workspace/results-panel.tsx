@@ -341,6 +341,13 @@ function ResultCard({ contradiction }: { contradiction: ScoredContradiction }) {
                 helper={`Signal ${contradiction.scoreBreakdown.depositionGapPenalty.signal.toFixed(2)}`}
               />
               <MetricTile
+                label="Specificity asymmetry"
+                value={formatContribution(
+                  contradiction.scoreBreakdown.asymmetricSpecificityPenalty.contribution,
+                )}
+                helper={`Signal ${contradiction.scoreBreakdown.asymmetricSpecificityPenalty.signal.toFixed(2)}`}
+              />
+              <MetricTile
                 label="Final confidence"
                 value={`${(contradiction.scoreBreakdown.confidence * 100).toFixed(0)}%`}
                 helper={`Raw score ${contradiction.scoreBreakdown.rawScore.toFixed(2)}`}

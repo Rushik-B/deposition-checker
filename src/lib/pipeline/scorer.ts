@@ -44,6 +44,17 @@ export function computeSelfCorrectionScore(signals: string[]): number {
   }, 0);
 }
 
+/**
+ * When one claim is "exact" and the other is "approximate", the discrepancy
+ * is likely normal memory variance.  Returns 0-1 where 1 means maximum
+ * asymmetry (exact vs vague).
+ */
+function computeAsymmetricSpecificity(claimA: Claim, claimB: Claim): number {
+  const a = mapSpecificity(claimA.specificity);
+  const b = mapSpecificity(claimB.specificity);
+  return Math.abs(a - b);
+}
+
 export function severityFromConfidence(confidence: number): Severity {
   if (confidence >= 0.78) {
     return 'HIGH';
@@ -90,14 +101,21 @@ export function scoreContradiction({
   );
   const gapDays = computeGapDays(depositionDates.A, depositionDates.B);
   const depositionGapPenalty = gapDays ? Math.min(gapDays / 365, 1) : 0;
+
+  // When one claim is exact and the other approximate/vague, the factual gap
+  // is more likely normal memory variance.  This penalty stacks with the hedge
+  // penalty to properly downweight "9:00 AM" vs "around 9:15" scenarios.
+  const asymmetricSpecificity = computeAsymmetricSpecificity(claimA, claimB);
+
   const rawScore =
     BASE_SCORES[classification.type] +
     0.18 * topicAlignment +
     0.14 * specificityScore +
     0.1 * temporalConflict -
-    0.16 * hedgePenalty -
+    0.25 * hedgePenalty -           // was 0.16 — stronger penalty for hedged language
     0.1 * selfCorrectionPenalty -
-    0.06 * depositionGapPenalty;
+    0.06 * depositionGapPenalty -
+    0.12 * asymmetricSpecificity;   // new: penalise exact-vs-approximate pairings
   const confidence = round(clamp(rawScore, 0.01, 0.99));
 
   return {
@@ -126,7 +144,7 @@ export function scoreContradiction({
       },
       hedgePenalty: {
         signal: round(hedgePenalty),
-        contribution: round(-0.16 * hedgePenalty),
+        contribution: round(-0.25 * hedgePenalty),
       },
       selfCorrectionPenalty: {
         signal: round(selfCorrectionPenalty),
@@ -135,6 +153,10 @@ export function scoreContradiction({
       depositionGapPenalty: {
         signal: round(depositionGapPenalty),
         contribution: round(-0.06 * depositionGapPenalty),
+      },
+      asymmetricSpecificityPenalty: {
+        signal: round(asymmetricSpecificity),
+        contribution: round(-0.12 * asymmetricSpecificity),
       },
       rawScore: round(rawScore),
       confidence,

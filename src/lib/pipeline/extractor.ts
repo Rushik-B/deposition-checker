@@ -12,10 +12,12 @@ import {
 } from '@/lib/llm/prompts';
 import { generateStructuredOutput } from '@/lib/llm/structured';
 import { hasConfiguredAnalysisModel } from '@/lib/llm/model';
+import type { PipelineLogger } from '@/lib/pipeline/progress';
 import { chunkTurns, dedupeClaims, estimateTokenCount } from '@/lib/utils/chunking';
 import { extractHedges } from '@/lib/utils/hedging';
 import { tokenize } from '@/lib/utils/overlap';
 import { inferSpecificity } from '@/lib/utils/specificity';
+import { extractDateRefs } from '@/lib/utils/temporal';
 
 const TOKEN_BUDGET = 12_000;
 const SELF_CORRECTION_PATTERNS = [
@@ -153,6 +155,43 @@ function sentenceSplit(answer: string): string[] {
     .filter(Boolean);
 }
 
+const CONTEXTUAL_DATE_CUE_PATTERN =
+  /\b(that|this|those|these)\s+(day|date|trip|meeting|briefing|audit|afternoon|morning|evening|week|conference|visit|call|hearing)\b/i;
+const SHORT_CONTEXT_ANSWER_MAX_CHARS = 80;
+
+function collectClaimDateRefs(
+  transcript: NormalizedTranscript,
+  turn: NormalizedTurn,
+  texts: string[],
+  extraRefs: string[] = [],
+): string[] {
+  const directRefs = extractDateRefs(texts.join(' '));
+  const refs = new Set([...directRefs, ...extraRefs]);
+  const shouldCarryPreviousDate =
+    refs.size === 0 || CONTEXTUAL_DATE_CUE_PATTERN.test(texts.join(' '));
+
+  if (!shouldCarryPreviousDate || turn.turnIndex === 0) {
+    return [...refs];
+  }
+
+  const previousTurn = transcript.turns[turn.turnIndex - 1];
+  if (!previousTurn) {
+    return [...refs];
+  }
+
+  const previousRefs = extractDateRefs(`${previousTurn.question} ${previousTurn.answer}`);
+  const previousAnswerIsBrief =
+    previousTurn.answer.trim().length > 0 &&
+    previousTurn.answer.trim().length <= SHORT_CONTEXT_ANSWER_MAX_CHARS;
+
+  if (previousRefs.length === 0 || !previousAnswerIsBrief) {
+    return [...refs];
+  }
+
+  previousRefs.forEach((ref) => refs.add(ref));
+  return [...refs];
+}
+
 function mapDraftToClaim(
   transcript: NormalizedTranscript,
   draft: ExtractedClaimDraft,
@@ -173,6 +212,12 @@ function mapDraftToClaim(
     topic: draft.topic,
     entities: [...new Set(draft.entities)],
     timeRefs: [...new Set(draft.timeRefs)],
+    dateRefs: collectClaimDateRefs(
+      transcript,
+      turn,
+      [turn.question, draft.claimText, draft.answerExcerpt],
+      draft.dateRefs ?? [],
+    ),
     polarity: draft.polarity,
     specificity: draft.specificity,
     hedges: [...new Set(draft.hedges)],
@@ -200,6 +245,7 @@ function buildHeuristicClaim(
     topic,
     entities: extractEntities(`${turn.question} ${expandedText}`),
     timeRefs: extractTimeRefs(expandedText),
+    dateRefs: collectClaimDateRefs(transcript, turn, [turn.question, expandedText]),
     polarity: inferPolarity(expandedText),
     specificity: inferSpecificity(expandedText),
     hedges: extractHedges(expandedText),
@@ -281,19 +327,36 @@ async function extractChunkWithLlm(
 
 export async function extractClaims(
   transcript: NormalizedTranscript,
+  options?: {
+    logger?: PipelineLogger;
+  },
 ): Promise<ExtractionResult> {
   const degradedModes = [...transcript.degradedModes];
   const { chunks, tokenGuardTriggered } = guardTurnChunks(transcript.turns);
+  const logger = options?.logger;
+
+  await logger?.(
+    'debug',
+    `Transcript ${transcript.depositionId}: ${transcript.turns.length} turns split into ${chunks.length} extraction chunk(s).`,
+  );
 
   if (tokenGuardTriggered) {
     degradedModes.push(
       `extractor-${transcript.depositionId.toLowerCase()}-token-guard`,
+    );
+    await logger?.(
+      'debug',
+      `Transcript ${transcript.depositionId}: token guard split oversized chunks before extraction.`,
     );
   }
 
   if (!hasConfiguredAnalysisModel()) {
     degradedModes.push(
       `extractor-${transcript.depositionId.toLowerCase()}-heuristic-fallback`,
+    );
+    await logger?.(
+      'warn',
+      `Transcript ${transcript.depositionId}: no analysis model configured, using heuristic extraction.`,
     );
     return {
       claims: dedupeClaims(heuristicExtractClaims(transcript)),
@@ -310,7 +373,12 @@ export async function extractClaims(
   const llmClaims: Claim[] = [];
   let repairedChunks = 0;
 
-  for (const chunk of chunks) {
+  for (const [index, chunk] of chunks.entries()) {
+    await logger?.(
+      'debug',
+      `Transcript ${transcript.depositionId}: extracting chunk ${index + 1}/${chunks.length} with ${chunk.length} turn(s).`,
+    );
+
     try {
       const { claims, repaired } = await extractChunkWithLlm(transcript, chunk);
       if (repaired) {
@@ -320,9 +388,17 @@ export async function extractClaims(
         );
       }
       llmClaims.push(...claims);
+      await logger?.(
+        repaired ? 'debug' : 'info',
+        `Transcript ${transcript.depositionId}: chunk ${index + 1}/${chunks.length} yielded ${claims.length} claim(s)${repaired ? ' after schema repair' : ''}.`,
+      );
     } catch (error) {
       degradedModes.push(
         `extractor-${transcript.depositionId.toLowerCase()}-heuristic-fallback`,
+      );
+      await logger?.(
+        'warn',
+        `Transcript ${transcript.depositionId}: chunk ${index + 1}/${chunks.length} failed, falling back to heuristic extraction for the full transcript.`,
       );
       return {
         claims: dedupeClaims(heuristicExtractClaims(transcript)),
@@ -337,8 +413,14 @@ export async function extractClaims(
     }
   }
 
+  const dedupedClaims = dedupeClaims(llmClaims);
+  await logger?.(
+    'debug',
+    `Transcript ${transcript.depositionId}: deduped ${llmClaims.length} raw claim(s) into ${dedupedClaims.length} unique claim(s).`,
+  );
+
   return {
-    claims: dedupeClaims(llmClaims),
+    claims: dedupedClaims,
     degradedModes: [...new Set(degradedModes)],
     stats: {
       chunks: chunks.length,
