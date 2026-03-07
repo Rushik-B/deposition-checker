@@ -39,6 +39,12 @@ export function tokenize(text: string): string[] {
     .filter((token) => token && !STOP_WORDS.has(token));
 }
 
+function claimTokens(
+  claim: Pick<Claim, 'keywords' | 'claimText'>,
+): string[] {
+  return [...new Set([...claim.keywords.map(normalizeToken), ...tokenize(claim.claimText)])];
+}
+
 export function jaccard(a: string[], b: string[]): number {
   const setA = new Set(a.map(normalizeToken).filter(Boolean));
   const setB = new Set(b.map(normalizeToken).filter(Boolean));
@@ -64,10 +70,26 @@ export function computeTopicOverlap(
   const topicB = normalizeToken(claimB.topic);
   const topicMatch = topicA && topicB ? (topicA === topicB ? 1 : topicA.includes(topicB) || topicB.includes(topicA) ? 0.6 : 0) : 0;
   const entityScore = jaccard(claimA.entities, claimB.entities);
-  const keywordScore = jaccard(
-    claimA.keywords.length > 0 ? claimA.keywords : tokenize(claimA.claimText),
-    claimB.keywords.length > 0 ? claimB.keywords : tokenize(claimB.claimText),
-  );
+  const keywordScore = jaccard(claimTokens(claimA), claimTokens(claimB));
 
   return Number((0.5 * topicMatch + 0.3 * entityScore + 0.2 * keywordScore).toFixed(4));
+}
+
+export function sharedSignalTokenStats(
+  claimA: Pick<Claim, 'keywords' | 'claimText'>,
+  claimB: Pick<Claim, 'keywords' | 'claimText'>,
+): {
+  count: number;
+  longest: number;
+  tokens: string[];
+} {
+  const tokensA = new Set(claimTokens(claimA).filter((token) => token.length >= 3));
+  const tokensB = new Set(claimTokens(claimB).filter((token) => token.length >= 3));
+  const shared = [...tokensA].filter((token) => tokensB.has(token)).sort();
+
+  return {
+    count: shared.length,
+    longest: shared.reduce((max, token) => Math.max(max, token.length), 0),
+    tokens: shared,
+  };
 }

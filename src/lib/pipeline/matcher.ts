@@ -10,7 +10,11 @@ import {
 import { generateStructuredOutput } from '@/lib/llm/structured';
 import { hasConfiguredAnalysisModel } from '@/lib/llm/model';
 import type { PipelineLogger } from '@/lib/pipeline/progress';
-import { computeTopicOverlap, jaccard } from '@/lib/utils/overlap';
+import {
+  computeTopicOverlap,
+  jaccard,
+  sharedSignalTokenStats,
+} from '@/lib/utils/overlap';
 import {
   computeDateOverlap,
   computeTemporalConflict,
@@ -37,6 +41,7 @@ type MatcherResult = {
 
 function buildReasons(claimA: Claim, claimB: Claim, overlapScore: number): string[] {
   const reasons: string[] = [];
+  const sharedContent = sharedSignalTokenStats(claimA, claimB);
 
   if (claimA.topic === claimB.topic) {
     reasons.push(`shared topic: ${claimA.topic}`);
@@ -45,6 +50,12 @@ function buildReasons(claimA: Claim, claimB: Claim, overlapScore: number): strin
   const entityOverlap = jaccard(claimA.entities, claimB.entities);
   if (entityOverlap > 0) {
     reasons.push(`shared entities overlap ${entityOverlap.toFixed(2)}`);
+  }
+
+  if (sharedContent.count >= 2 || sharedContent.longest >= 8) {
+    reasons.push(
+      `shared content terms ${sharedContent.count} (${sharedContent.tokens.slice(0, 4).join(', ')})`,
+    );
   }
 
   const dateOverlap = computeDateOverlap(claimA, claimB);
@@ -82,10 +93,13 @@ function deterministicPrefilter(claimsA: Claim[], claimsB: Claim[]): CandidatePa
       const entityOverlap = jaccard(claimA.entities, claimB.entities);
       const temporalConflict = computeTemporalConflict(claimA, claimB);
       const dateOverlap = computeDateOverlap(claimA, claimB);
+      const sharedContent = sharedSignalTokenStats(claimA, claimB);
       const hasPolarityOpposition =
         claimA.polarity !== claimB.polarity &&
         claimA.polarity !== 'uncertain' &&
         claimB.polarity !== 'uncertain';
+      const hasSharedContentSignal =
+        sharedContent.count >= 2 || sharedContent.longest >= 8;
 
       // --- Anti-signal: both claims have dates but none overlap. ---
       // If both claims carry explicit date references that point to different
@@ -101,6 +115,7 @@ function deterministicPrefilter(claimsA: Claim[], claimsB: Claim[]): CandidatePa
       const shouldKeep =
         overlapScore >= MATCH_THRESHOLD ||
         entityOverlap > 0 ||
+        hasSharedContentSignal ||
         temporalConflict > 0 ||
         dateOverlap > 0 ||
         (hasPolarityOpposition && (entityOverlap > 0 || dateOverlap > 0 || overlapScore >= 0.1)) ||
@@ -113,6 +128,7 @@ function deterministicPrefilter(claimsA: Claim[], claimsB: Claim[]): CandidatePa
       // Boost effective score for pairs that share a date ref — these are
       // about the same event and should rank higher in the candidate list.
       const entityBoost = entityOverlap >= 0.15 ? 0.1 : 0;
+      const contentBoost = hasSharedContentSignal ? 0.12 : 0;
       const dateBoost = dateOverlap > 0 ? 0.25 : 0;
       const polarityBoost = hasPolarityOpposition ? 0.15 : 0;
 
@@ -120,7 +136,10 @@ function deterministicPrefilter(claimsA: Claim[], claimsB: Claim[]): CandidatePa
         claimAId: claimA.id,
         claimBId: claimB.id,
         matchReasons: buildReasons(claimA, claimB, overlapScore),
-        overlapScore: Math.min(overlapScore + dateBoost + polarityBoost + entityBoost, 1),
+        overlapScore: Math.min(
+          overlapScore + dateBoost + polarityBoost + entityBoost + contentBoost,
+          1,
+        ),
       });
     }
   }
@@ -135,6 +154,7 @@ function deterministicSelection(candidates: CandidatePair[]): CandidatePair[] {
     const hasStrongReason = candidate.matchReasons.some((reason) =>
       reason.includes('shared topic') ||
       reason.includes('shared entities') ||
+      reason.includes('shared content terms') ||
       reason.includes('shared date refs') ||
       reason.includes('polarity opposition'),
     );
@@ -218,6 +238,7 @@ export async function matchClaims(
 
   try {
     const batches = chunkCandidates(candidates);
+    const recallGuardPairs = deterministicSelection(candidates);
     const selected: CandidatePair[] = [];
     let repairedBatchCount = 0;
 
@@ -263,10 +284,10 @@ export async function matchClaims(
       );
     }
 
-    const pairs = dedupePairs(selected);
+    const pairs = dedupePairs([...selected, ...recallGuardPairs]);
     await logger?.(
       'debug',
-      `Matcher deduped ${selected.length} selected pair(s) into ${pairs.length} unique pair(s).`,
+      `Matcher deduped ${selected.length} model-selected pair(s) plus ${recallGuardPairs.length} deterministic recall-guard pair(s) into ${pairs.length} unique pair(s).`,
     );
 
     return {

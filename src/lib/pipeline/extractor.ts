@@ -136,7 +136,11 @@ function inferTopic(question: string, answerText: string): string {
 }
 
 function buildKeywords(question: string, answerText: string, topic: string): string[] {
-  return [...new Set(tokenize(`${question} ${answerText} ${topic}`))].slice(0, 8);
+  return [...new Set([
+    ...tokenize(topic),
+    ...tokenize(answerText),
+    ...tokenize(question),
+  ])].slice(0, 12);
 }
 
 function expandShortAnswer(question: string, sentence: string): string {
@@ -202,6 +206,9 @@ function mapDraftToClaim(
     return null;
   }
 
+  const combinedText = [turn.question, draft.claimText, draft.answerExcerpt].join(' ');
+  const inferredPolarity = inferPolarity(combinedText);
+
   return {
     id: `${transcript.depositionId}-${draft.turnIndex}-${index}`,
     depositionId: transcript.depositionId,
@@ -210,19 +217,28 @@ function mapDraftToClaim(
     answerExcerpt: draft.answerExcerpt,
     claimText: draft.claimText,
     topic: draft.topic,
-    entities: [...new Set(draft.entities)],
-    timeRefs: [...new Set(draft.timeRefs)],
+    entities: [...new Set([...draft.entities, ...extractEntities(combinedText)])],
+    timeRefs: [...new Set([...draft.timeRefs, ...extractTimeRefs(combinedText)])],
     dateRefs: collectClaimDateRefs(
       transcript,
       turn,
       [turn.question, draft.claimText, draft.answerExcerpt],
       draft.dateRefs ?? [],
     ),
-    polarity: draft.polarity,
-    specificity: draft.specificity,
-    hedges: [...new Set(draft.hedges)],
-    selfCorrectionSignals: [...new Set(draft.selfCorrectionSignals)],
-    keywords: [...new Set(draft.keywords)],
+    polarity: inferredPolarity === 'affirm' ? draft.polarity : inferredPolarity,
+    specificity: inferSpecificity(combinedText),
+    hedges: [...new Set([...draft.hedges, ...extractHedges(combinedText)])],
+    selfCorrectionSignals: [
+      ...new Set([
+        ...draft.selfCorrectionSignals,
+        ...extractSelfCorrectionSignals(combinedText),
+      ]),
+    ],
+    keywords: buildKeywords(
+      turn.question,
+      `${draft.claimText} ${draft.answerExcerpt}`,
+      draft.topic,
+    ),
   };
 }
 
@@ -272,6 +288,78 @@ function heuristicExtractClaims(transcript: NormalizedTranscript): Claim[] {
   });
 
   return claims;
+}
+
+function sentenceCoverageScore(sentence: string, claim: Claim): number {
+  const sentenceTokens = new Set(tokenize(sentence));
+  if (sentenceTokens.size === 0) {
+    return 1;
+  }
+
+  const claimTokens = new Set(
+    tokenize(`${claim.claimText} ${claim.answerExcerpt}`),
+  );
+  if (claimTokens.size === 0) {
+    return 0;
+  }
+
+  const overlap = [...sentenceTokens].filter((token) => claimTokens.has(token)).length;
+  return overlap / sentenceTokens.size;
+}
+
+function isBackfillWorthySentence(sentence: string): boolean {
+  return tokenize(sentence).length >= 3;
+}
+
+function backfillDroppedSentences(
+  transcript: NormalizedTranscript,
+  claims: Claim[],
+): Claim[] {
+  const claimsByTurn = new Map<number, Claim[]>();
+
+  for (const claim of claims) {
+    const existing = claimsByTurn.get(claim.turnIndex) ?? [];
+    existing.push(claim);
+    claimsByTurn.set(claim.turnIndex, existing);
+  }
+
+  const backfilledClaims: Claim[] = [];
+
+  for (const turn of transcript.turns) {
+    const turnClaims = claimsByTurn.get(turn.turnIndex) ?? [];
+    const sentences = sentenceSplit(turn.answer);
+
+    let nextIndex = turnClaims.length;
+
+    for (const sentence of sentences) {
+      const trimmed = sentence.trim();
+      if (!trimmed || !isBackfillWorthySentence(trimmed)) {
+        continue;
+      }
+
+      const covered = turnClaims.some(
+        (claim) => sentenceCoverageScore(trimmed, claim) >= 0.5,
+      );
+      if (covered) {
+        continue;
+      }
+
+      const backfilled = buildHeuristicClaim(
+        transcript,
+        turn,
+        trimmed,
+        nextIndex,
+      );
+
+      turnClaims.push(backfilled);
+      backfilledClaims.push(backfilled);
+      nextIndex += 1;
+    }
+  }
+
+  return backfilledClaims.length > 0
+    ? [...claims, ...backfilledClaims]
+    : claims;
 }
 
 function guardTurnChunks(turns: NormalizedTurn[]): {
@@ -413,10 +501,20 @@ export async function extractClaims(
     }
   }
 
-  const dedupedClaims = dedupeClaims(llmClaims);
+  const coverageSafeClaims = backfillDroppedSentences(transcript, llmClaims);
+  const dedupedClaims = dedupeClaims(coverageSafeClaims);
+  if (coverageSafeClaims.length !== llmClaims.length) {
+    degradedModes.push(
+      `extractor-${transcript.depositionId.toLowerCase()}-coverage-backfill`,
+    );
+    await logger?.(
+      'debug',
+      `Transcript ${transcript.depositionId}: coverage backfill added ${coverageSafeClaims.length - llmClaims.length} claim(s) for under-extracted answer sentences.`,
+    );
+  }
   await logger?.(
     'debug',
-    `Transcript ${transcript.depositionId}: deduped ${llmClaims.length} raw claim(s) into ${dedupedClaims.length} unique claim(s).`,
+    `Transcript ${transcript.depositionId}: deduped ${coverageSafeClaims.length} raw claim(s) into ${dedupedClaims.length} unique claim(s).`,
   );
 
   return {
