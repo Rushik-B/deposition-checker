@@ -156,8 +156,12 @@ function StatusCard({
       <CardContent className="flex flex-col gap-3">
         {meta ? (
           <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-1 2xl:grid-cols-2">
-            <MetricTile compact label="Provider" value={meta.provider.toUpperCase()} />
-            <MetricTile compact label="Witness" value={meta.witnessName ?? 'Unknown'} />
+            <MetricTile
+              compact
+              className="sm:col-span-2 xl:col-span-1 2xl:col-span-2"
+              label="Witness"
+              value={meta.witnessName ?? 'Unknown'}
+            />
             <MetricTile
               compact
               label="Deposition A"

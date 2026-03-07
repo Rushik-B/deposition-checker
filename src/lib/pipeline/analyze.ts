@@ -342,12 +342,18 @@ export async function analyzeTranscripts(
     },
   ).sort((left, right) => right.confidence - left.confidence);
 
-  // Collapse duplicate findings about the same underlying event.
-  const contradictions = dedupeByEvent(scoredAll);
+  // Keep the existing event-level collapse for full LLM runs, but skip it in
+  // heuristic fallback mode so generic "fact assertion" labels do not suppress
+  // more specific contradictions in local evals.
+  const contradictions = hasAnalysisModel ? dedupeByEvent(scoredAll) : scoredAll;
   const scoreMs = elapsedMs(scoreStart);
   await scoreLogger(
     'debug',
-    `Score stage received ${surfacedPairs.length} surfaced pair(s) from ${classified.classifications.length} classification(s). Event dedup: ${scoredAll.length} → ${contradictions.length}.`,
+    `Score stage received ${surfacedPairs.length} surfaced pair(s) from ${classified.classifications.length} classification(s). ${
+      hasAnalysisModel
+        ? `Event dedup: ${scoredAll.length} → ${contradictions.length}.`
+        : 'Event dedup skipped in heuristic fallback mode.'
+    }`,
   );
   await emitLog(
     observer,
