@@ -4,45 +4,68 @@ import {
   getTranscriptionModel,
   hasConfiguredTranscriptionModel,
 } from '@/lib/llm/model';
-import { transcriptionResponseSchema } from '@/lib/schemas';
+import { transcriptUploadResponseSchema } from '@/lib/schemas';
+import {
+  getAudioTranscriptMediaType,
+  getTranscriptUploadKind,
+  normalizeUploadedTranscriptText,
+} from '@/lib/transcript-upload';
 
 export const runtime = 'nodejs';
 
-const ACCEPTED_AUDIO_TYPES = new Set([
-  'audio/mpeg',
-  'audio/mp3',
-  'audio/wav',
-  'audio/x-wav',
-  'audio/wave',
-  'audio/mp4',
-  'audio/x-m4a',
-  'audio/aac',
-]);
-
 export async function POST(request: Request) {
-  if (!hasConfiguredTranscriptionModel()) {
-    return Response.json(
-      {
-        error: 'GOOGLE_GENERATIVE_AI_API_KEY is required for audio transcription.',
-      },
-      { status: 503 },
-    );
-  }
-
   try {
     const formData = await request.formData();
-    const file = formData.get('audio');
+    const file = formData.get('file') ?? formData.get('audio');
 
     if (!(file instanceof File)) {
-      return Response.json({ error: 'Upload an audio file.' }, { status: 400 });
-    }
-
-    if (file.type && !ACCEPTED_AUDIO_TYPES.has(file.type)) {
       return Response.json(
         {
-          error: `Unsupported file type: ${file.type}`,
+          error: 'Upload a .txt transcript or a supported audio file.',
         },
         { status: 400 },
+      );
+    }
+
+    const uploadKind = getTranscriptUploadKind(file);
+
+    if (uploadKind === 'text') {
+      const transcript = normalizeUploadedTranscriptText(await file.text()).trim();
+
+      if (!transcript) {
+        return Response.json(
+          {
+            error: 'The selected .txt file is empty.',
+          },
+          { status: 400 },
+        );
+      }
+
+      return Response.json(
+        transcriptUploadResponseSchema.parse({
+          transcript,
+          provider: 'upload',
+          degradedModes: [],
+        }),
+      );
+    }
+
+    if (uploadKind !== 'audio') {
+      return Response.json(
+        {
+          error: 'Unsupported file type. Use .txt, MP3, WAV, M4A, or AAC.',
+        },
+        { status: 400 },
+      );
+    }
+
+    if (!hasConfiguredTranscriptionModel()) {
+      return Response.json(
+        {
+          error:
+            'GOOGLE_GENERATIVE_AI_API_KEY is required for audio transcription. Plain .txt uploads work without it.',
+        },
+        { status: 503 },
       );
     }
 
@@ -62,7 +85,7 @@ export async function POST(request: Request) {
             {
               type: 'file',
               data: bytes,
-              mediaType: file.type || 'audio/mpeg',
+              mediaType: getAudioTranscriptMediaType(file) ?? 'audio/mpeg',
               filename: file.name,
             },
           ],
@@ -71,8 +94,8 @@ export async function POST(request: Request) {
     });
 
     return Response.json(
-      transcriptionResponseSchema.parse({
-        transcript: text.trim(),
+      transcriptUploadResponseSchema.parse({
+        transcript: normalizeUploadedTranscriptText(text).trim(),
         provider: 'gemini',
         degradedModes: [],
       }),

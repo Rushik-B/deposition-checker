@@ -17,6 +17,13 @@ import { computeTemporalConflict } from '@/lib/utils/temporal';
 type ClassifierResult = {
   classifications: Classification[];
   degradedModes: string[];
+  stats: {
+    fallbackCount: number;
+    mode: 'llm' | 'heuristic';
+    pairCount: number;
+    repairedCount: number;
+    surfacedCount: number;
+  };
 };
 
 function normalize(text: string): string {
@@ -170,46 +177,65 @@ export async function classifyPairs(
 
   if (!hasConfiguredAnalysisModel()) {
     degradedModes.push('classifier-heuristic-fallback');
+    const classifications = pairs.map((pair) =>
+      classifyHeuristically(pair, claimsById.get(pair.claimAId)!, claimsById.get(pair.claimBId)!),
+    );
+
     return {
-      classifications: pairs.map((pair) =>
-        classifyHeuristically(pair, claimsById.get(pair.claimAId)!, claimsById.get(pair.claimBId)!),
-      ),
+      classifications,
       degradedModes,
+      stats: {
+        fallbackCount: pairs.length,
+        mode: 'heuristic',
+        pairCount: pairs.length,
+        repairedCount: 0,
+        surfacedCount: classifications.filter((item) => item.shouldSurface).length,
+      },
     };
   }
 
-  const settled = await Promise.allSettled(
+  const classifications: Classification[] = [];
+  let fallbackCount = 0;
+  let repairedCount = 0;
+
+  const settled = await Promise.all(
     pairs.map(async (pair) => {
       const claimA = claimsById.get(pair.claimAId)!;
       const claimB = claimsById.get(pair.claimBId)!;
 
       try {
-        return await classifyWithLlm(pair, claimA, claimB);
-      } catch (error) {
+        const result = await classifyWithLlm(pair, claimA, claimB);
+        if (result.repaired) {
+          repairedCount += 1;
+          degradedModes.push('classifier-repair-pass');
+        }
+        return result.classification;
+      } catch {
+        fallbackCount += 1;
         return {
-          repaired: false,
-          classification: classifyHeuristically(pair, claimA, claimB),
+          ...classifyHeuristically(pair, claimA, claimB),
         };
       }
     }),
   );
 
-  const classifications: Classification[] = [];
-
-  settled.forEach((result) => {
-    if (result.status === 'fulfilled') {
-      if (result.value.repaired) {
-        degradedModes.push('classifier-repair-pass');
-      }
-      classifications.push(result.value.classification);
-      return;
-    }
-
-    degradedModes.push('classifier-heuristic-fallback');
+  settled.forEach((classification) => {
+    classifications.push(classification);
   });
+
+  if (fallbackCount > 0) {
+    degradedModes.push('classifier-heuristic-fallback');
+  }
 
   return {
     classifications,
     degradedModes: [...new Set(degradedModes)],
+    stats: {
+      fallbackCount,
+      mode: fallbackCount === pairs.length ? 'heuristic' : 'llm',
+      pairCount: pairs.length,
+      repairedCount,
+      surfacedCount: classifications.filter((item) => item.shouldSurface).length,
+    },
   };
 }

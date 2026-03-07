@@ -163,9 +163,13 @@ export const analyzeResponseSchema = z.object({
   meta: analysisMetaSchema,
 });
 
-export const transcriptionResponseSchema = z.object({
+export const analysisMarkdownExportRequestSchema = z.object({
+  results: analyzeResponseSchema,
+});
+
+export const transcriptUploadResponseSchema = z.object({
   transcript: z.string(),
-  provider: z.literal('gemini'),
+  provider: z.enum(['gemini', 'upload']),
   degradedModes: z.array(z.string()),
 });
 
@@ -183,3 +187,7 @@ export type Classification = z.infer<typeof classificationSchema>;
 export type ScoredContradiction = z.infer<typeof scoredContradictionSchema>;
 export type AnalyzeRequest = z.infer<typeof analyzeRequestSchema>;
 export type AnalyzeResponse = z.infer<typeof analyzeResponseSchema>;
+export type AnalysisMarkdownExportRequest = z.infer<
+  typeof analysisMarkdownExportRequestSchema
+>;
+export type TranscriptUploadResponse = z.infer<typeof transcriptUploadResponseSchema>;

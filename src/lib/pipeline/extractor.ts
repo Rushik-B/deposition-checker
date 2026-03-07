@@ -76,6 +76,12 @@ const ENTITY_BLACKLIST = new Set([
 type ExtractionResult = {
   claims: Claim[];
   degradedModes: string[];
+  stats: {
+    chunks: number;
+    repairedChunks: number;
+    tokenGuardTriggered: boolean;
+    mode: 'llm' | 'heuristic';
+  };
 };
 
 function extractTimeRefs(text: string): string[] {
@@ -292,15 +298,23 @@ export async function extractClaims(
     return {
       claims: dedupeClaims(heuristicExtractClaims(transcript)),
       degradedModes: [...new Set(degradedModes)],
+      stats: {
+        chunks: chunks.length,
+        repairedChunks: 0,
+        tokenGuardTriggered,
+        mode: 'heuristic',
+      },
     };
   }
 
   const llmClaims: Claim[] = [];
+  let repairedChunks = 0;
 
   for (const chunk of chunks) {
     try {
       const { claims, repaired } = await extractChunkWithLlm(transcript, chunk);
       if (repaired) {
+        repairedChunks += 1;
         degradedModes.push(
           `extractor-${transcript.depositionId.toLowerCase()}-repair-pass`,
         );
@@ -313,6 +327,12 @@ export async function extractClaims(
       return {
         claims: dedupeClaims(heuristicExtractClaims(transcript)),
         degradedModes: [...new Set(degradedModes)],
+        stats: {
+          chunks: chunks.length,
+          repairedChunks,
+          tokenGuardTriggered,
+          mode: 'heuristic',
+        },
       };
     }
   }
@@ -320,5 +340,11 @@ export async function extractClaims(
   return {
     claims: dedupeClaims(llmClaims),
     degradedModes: [...new Set(degradedModes)],
+    stats: {
+      chunks: chunks.length,
+      repairedChunks,
+      tokenGuardTriggered,
+      mode: 'llm',
+    },
   };
 }

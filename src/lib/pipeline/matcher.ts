@@ -20,6 +20,14 @@ const LLM_BATCH_SIZE = 30;
 type MatcherResult = {
   pairs: CandidatePair[];
   degradedModes: string[];
+  stats: {
+    batchCount: number;
+    candidateCapReached: boolean;
+    candidateCount: number;
+    mode: 'llm' | 'deterministic';
+    repairedBatchCount: number;
+    selectedCount: number;
+  };
 };
 
 function buildReasons(claimA: Claim, claimB: Claim, overlapScore: number): string[] {
@@ -126,15 +134,25 @@ export async function matchClaims(
 
   if (!hasConfiguredAnalysisModel()) {
     degradedModes.push('matcher-deterministic-fallback');
+    const pairs = dedupePairs(deterministicSelection(candidates));
     return {
-      pairs: dedupePairs(deterministicSelection(candidates)),
+      pairs,
       degradedModes,
+      stats: {
+        batchCount: 0,
+        candidateCapReached: candidates.length === MAX_MATCH_CANDIDATES,
+        candidateCount: candidates.length,
+        mode: 'deterministic',
+        repairedBatchCount: 0,
+        selectedCount: pairs.length,
+      },
     };
   }
 
   try {
     const batches = chunkCandidates(candidates);
     const selected: CandidatePair[] = [];
+    let repairedBatchCount = 0;
 
     for (const batch of batches) {
       const { output, repaired } = await generateStructuredOutput({
@@ -153,6 +171,7 @@ export async function matchClaims(
       });
 
       if (repaired) {
+        repairedBatchCount += 1;
         degradedModes.push('matcher-repair-pass');
       }
 
@@ -167,15 +186,34 @@ export async function matchClaims(
       );
     }
 
+    const pairs = dedupePairs(selected);
+
     return {
-      pairs: dedupePairs(selected),
+      pairs,
       degradedModes,
+      stats: {
+        batchCount: batches.length,
+        candidateCapReached: candidates.length === MAX_MATCH_CANDIDATES,
+        candidateCount: candidates.length,
+        mode: 'llm',
+        repairedBatchCount,
+        selectedCount: pairs.length,
+      },
     };
   } catch (error) {
     degradedModes.push('matcher-deterministic-fallback');
+    const pairs = dedupePairs(deterministicSelection(candidates));
     return {
-      pairs: dedupePairs(deterministicSelection(candidates)),
+      pairs,
       degradedModes,
+      stats: {
+        batchCount: 0,
+        candidateCapReached: candidates.length === MAX_MATCH_CANDIDATES,
+        candidateCount: candidates.length,
+        mode: 'deterministic',
+        repairedBatchCount: 0,
+        selectedCount: pairs.length,
+      },
     };
   }
 }
