@@ -112,6 +112,7 @@ function deterministicPrefilter(claimsA: Claim[], claimsB: Claim[]): CandidatePa
 
       // Boost effective score for pairs that share a date ref — these are
       // about the same event and should rank higher in the candidate list.
+      const entityBoost = entityOverlap >= 0.15 ? 0.1 : 0;
       const dateBoost = dateOverlap > 0 ? 0.25 : 0;
       const polarityBoost = hasPolarityOpposition ? 0.15 : 0;
 
@@ -119,7 +120,7 @@ function deterministicPrefilter(claimsA: Claim[], claimsB: Claim[]): CandidatePa
         claimAId: claimA.id,
         claimBId: claimB.id,
         matchReasons: buildReasons(claimA, claimB, overlapScore),
-        overlapScore: Math.min(overlapScore + dateBoost + polarityBoost, 1),
+        overlapScore: Math.min(overlapScore + dateBoost + polarityBoost + entityBoost, 1),
       });
     }
   }

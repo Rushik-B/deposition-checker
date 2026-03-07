@@ -17,7 +17,6 @@ import { WorkspaceSidebar } from '@/components/deposition-workspace/workspace-si
 import {
   createInitialStageProgress,
   type AnalyzeStreamEvent,
-  type PipelineLogEntry,
   type PipelineStageEvent,
   type PipelineStageId,
   type PipelineStageProgress,
@@ -103,7 +102,6 @@ export function DepositionChecker({
   const [stageProgress, setStageProgress] = useState<PipelineStageProgress>(
     createInitialStageProgress,
   );
-  const [pipelineLogs, setPipelineLogs] = useState<PipelineLogEntry[]>([]);
   const inputARef = useRef<HTMLInputElement>(null);
   const inputBRef = useRef<HTMLInputElement>(null);
   const resultsRef = useRef<HTMLDivElement>(null);
@@ -140,7 +138,6 @@ export function DepositionChecker({
     setIsExportingMarkdown(false);
     setActiveStageId('normalize');
     setStageProgress(createInitialStageProgress());
-    setPipelineLogs([]);
   };
 
   const updateTranscript = (slot: TranscriptSlot, value: string) => {
@@ -165,7 +162,6 @@ export function DepositionChecker({
     setIsExportingMarkdown(false);
     setActiveStageId('normalize');
     setStageProgress(createInitialStageProgress());
-    setPipelineLogs([]);
   };
 
   const runAnalysis = async () => {
@@ -178,7 +174,6 @@ export function DepositionChecker({
     setIsAnalyzing(true);
     setActiveStageId('normalize');
     setStageProgress(createInitialStageProgress());
-    setPipelineLogs([]);
     let latestStageId: PipelineStageId = 'normalize';
 
     try {
@@ -221,11 +216,6 @@ export function DepositionChecker({
           return;
         }
 
-        if (event.type === 'log') {
-          setPipelineLogs((current) => [...current, event.entry]);
-          return;
-        }
-
         if (event.type === 'result') {
           finalResult = event.data;
           setResults(event.data);
@@ -234,7 +224,9 @@ export function DepositionChecker({
           return;
         }
 
-        throw new Error(event.error);
+        if (event.type === 'error') {
+          throw new Error(event.error);
+        }
       };
 
       while (true) {
@@ -267,19 +259,6 @@ export function DepositionChecker({
           type: 'stage',
         }),
       );
-      setPipelineLogs((current) => [
-        ...current,
-        {
-          id: crypto.randomUUID(),
-          level: 'error',
-          message:
-            analysisError instanceof Error
-              ? analysisError.message
-              : 'Analysis failed unexpectedly.',
-          stage: latestStageId,
-          timestamp: new Date().toISOString(),
-        },
-      ]);
       setResults(null);
       setError(
         analysisError instanceof Error
@@ -460,7 +439,6 @@ export function DepositionChecker({
             canAnalyze={canAnalyze}
             isAnalyzing={isAnalyzing}
             loadedTranscriptCount={loadedTranscriptCount}
-            logs={pipelineLogs}
             meta={meta}
             onReset={resetToSample}
             onRun={() => {

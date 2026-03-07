@@ -4,7 +4,6 @@ import {
   Circle,
   Clock3,
   LoaderCircle,
-  TerminalSquare,
   TriangleAlert,
 } from 'lucide-react';
 
@@ -18,20 +17,12 @@ import {
   CardTitle,
 } from '@/components/ui/card';
 import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from '@/components/ui/collapsible';
-import {
   ANALYSIS_STAGES,
   TYPE_ENTRIES,
   formatDateLabel,
 } from '@/components/deposition-workspace/config';
 import { MetricTile } from '@/components/deposition-workspace/metric-tile';
-import type {
-  PipelineLogEntry,
-  PipelineStageProgress,
-} from '@/lib/pipeline/progress';
+import type { PipelineStageProgress } from '@/lib/pipeline/progress';
 import type { AnalyzeResponse } from '@/lib/schemas';
 import { cn } from '@/lib/utils';
 
@@ -39,7 +30,6 @@ type WorkspaceSidebarProps = {
   canAnalyze: boolean;
   isAnalyzing: boolean;
   loadedTranscriptCount: number;
-  logs: PipelineLogEntry[];
   meta: AnalyzeResponse['meta'] | null;
   onReset: () => void;
   onRun: () => void;
@@ -50,7 +40,6 @@ export function WorkspaceSidebar({
   canAnalyze,
   isAnalyzing,
   loadedTranscriptCount,
-  logs,
   meta,
   onReset,
   onRun,
@@ -70,7 +59,6 @@ export function WorkspaceSidebar({
         meta={meta}
         stageProgress={stageProgress}
       />
-      <LogsCard logs={logs} />
       <LegendCard />
     </aside>
   );
@@ -281,82 +269,6 @@ function StageStateBadge({
       <Circle className="mr-1 size-3" />
       Pending
     </Badge>
-  );
-}
-
-function LogsCard({ logs }: Pick<WorkspaceSidebarProps, 'logs'>) {
-  if (logs.length === 0) {
-    return null;
-  }
-
-  return (
-    <Card className="border border-border/80 bg-card shadow-[0_10px_24px_rgba(63,46,29,0.05)]">
-      <Collapsible defaultOpen>
-        <CardHeader>
-          <div className="flex items-start justify-between gap-3">
-            <div className="space-y-1">
-              <CardTitle className="flex items-center gap-2 text-lg">
-                <TerminalSquare className="text-primary" />
-                Pipeline logs
-              </CardTitle>
-              <CardDescription>
-                Live backend messages from the current or most recent analysis run.
-              </CardDescription>
-            </div>
-
-            <CollapsibleTrigger
-              render={<Button variant="outline" size="sm" className="shrink-0" />}
-            >
-              Toggle
-            </CollapsibleTrigger>
-          </div>
-        </CardHeader>
-
-        <CollapsibleContent>
-          <CardContent>
-            <div className="max-h-[22rem] space-y-2 overflow-y-auto rounded-md border border-border/80 bg-background p-3">
-              {logs.map((entry) => (
-                <div
-                  key={entry.id}
-                  className="rounded-md border border-border/70 bg-card px-3 py-2"
-                >
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Badge variant="outline" className="font-mono text-[0.65rem]">
-                      {entry.stage.toUpperCase()}
-                    </Badge>
-                    <Badge
-                      className={cn(
-                        'font-mono text-[0.65rem]',
-                        entry.level === 'debug' &&
-                          'border-zinc-300 bg-zinc-100 text-zinc-800',
-                        entry.level === 'error' &&
-                          'border-destructive/20 bg-destructive/10 text-destructive',
-                        entry.level === 'warn' &&
-                          'border-amber-200 bg-amber-100 text-amber-800',
-                        entry.level === 'info' &&
-                          'border-sky-200 bg-sky-100 text-sky-800',
-                      )}
-                    >
-                      {entry.level.toUpperCase()}
-                    </Badge>
-                    <span className="font-mono text-[0.7rem] text-muted-foreground">
-                      {new Intl.DateTimeFormat('en-US', {
-                        hour: 'numeric',
-                        minute: '2-digit',
-                        second: '2-digit',
-                      }).format(new Date(entry.timestamp))}
-                    </span>
-                  </div>
-                  <p className="mt-2 font-mono text-xs leading-5 text-foreground">
-                    {entry.message}
-                  </p>
-                </div>
-              ))}
-            </div>
-          </CardContent>
-        </CollapsibleContent>
-      </Collapsible>
-    </Card>
   );
 }
 

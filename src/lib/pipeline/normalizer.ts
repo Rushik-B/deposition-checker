@@ -8,33 +8,115 @@ import { parseDepositionDate } from '@/lib/utils/temporal';
 
 const DATE_PATTERN =
   /\b(January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2},\s+\d{4}\b/i;
+const QA_LINE_PATTERN = /^(Q|A):\s*/i;
+const MAX_PREAMBLE_LINES = 60;
 
 function normalizeWhitespace(value: string): string {
   return value.replace(/\s+/g, ' ').trim();
 }
 
-function extractHeader(text: string): string | null {
+function extractPreambleLines(text: string): string[] {
+  const lines = text.split(/\r?\n/);
+  const preamble: string[] = [];
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      continue;
+    }
+
+    if (QA_LINE_PATTERN.test(trimmed)) {
+      break;
+    }
+
+    preamble.push(trimmed);
+
+    if (preamble.length >= MAX_PREAMBLE_LINES) {
+      break;
+    }
+  }
+
+  return preamble;
+}
+
+function extractHeader(preambleLines: string[]): string | null {
   return (
-    text
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .find(Boolean) ?? null
+    preambleLines.find((line) => /\bdeposition of\b/i.test(line)) ??
+    preambleLines.find(Boolean) ??
+    null
   );
 }
 
-function extractWitnessName(header: string | null): string | null {
-  if (!header) {
-    return null;
+function normalizeNameToken(token: string): string {
+  if (!/[A-Za-z]/.test(token)) {
+    return token;
   }
 
-  const match = header.match(/deposition of\s+(.+?)(?:\s+[—-]\s+|$)/i);
-  return match?.[1]?.trim() ?? null;
+  if (/^(?:[A-Z]\.)+$/.test(token) || /^[IVXLCDM]+$/i.test(token)) {
+    return token.toUpperCase();
+  }
+
+  return token.toLowerCase().replace(/(^|[-'])[a-z]/g, (match) => match.toUpperCase());
 }
 
-function extractDate(header: string | null): string | null {
-  const dateMatch = header?.match(DATE_PATTERN)?.[0] ?? null;
-  const parsed = dateMatch ? parseDepositionDate(dateMatch) : null;
-  return parsed ? parsed.toISOString().slice(0, 10) : null;
+function normalizeWitnessName(value: string): string {
+  if (/[a-z]/.test(value)) {
+    return value;
+  }
+
+  return value
+    .split(/\s+/)
+    .map(normalizeNameToken)
+    .join(' ');
+}
+
+function cleanWitnessCandidate(value: string): string | null {
+  let cleaned = normalizeWhitespace(value).replace(
+    /\s*\((?:vol(?:ume)?\.?)\s*[^)]*\)\s*$/i,
+    '',
+  );
+
+  const dateMatch = cleaned.match(DATE_PATTERN);
+  if (dateMatch && dateMatch.index !== undefined) {
+    cleaned = cleaned.slice(0, dateMatch.index);
+  }
+
+  cleaned = cleaned.replace(/(?:\s*[-—:,;])+\s*$/, '').trim();
+  return cleaned ? normalizeWitnessName(cleaned) : null;
+}
+
+function extractWitnessName(preambleLines: string[]): string | null {
+  for (const line of preambleLines) {
+    const match =
+      line.match(/\bdeposition of\s+(.+)$/i) ??
+      line.match(/\bdeponent\s*:\s*(.+)$/i) ??
+      line.match(/\bwitness\s*:\s*(.+)$/i);
+
+    if (!match?.[1]) {
+      continue;
+    }
+
+    const witnessName = cleanWitnessCandidate(match[1]);
+    if (witnessName) {
+      return witnessName;
+    }
+  }
+
+  return null;
+}
+
+function extractDate(preambleLines: string[]): string | null {
+  for (const line of preambleLines) {
+    const labeledDate = line.match(/\bdate\s*:\s*(.+)$/i)?.[1];
+    const candidate = labeledDate ?? line.match(DATE_PATTERN)?.[0] ?? null;
+    const parsed = candidate ? parseDepositionDate(candidate) : null;
+
+    if (parsed) {
+      return parsed.toISOString().slice(0, 10);
+    }
+  }
+
+  return null;
 }
 
 function buildFallbackTurn(text: string): NormalizedTurn[] {
@@ -65,9 +147,10 @@ export function normalizeTranscript(
 ): NormalizedTranscript {
   const degradedModes: string[] = [];
   const lines = rawTranscript.split(/\r?\n/);
-  const header = extractHeader(rawTranscript);
-  const witnessName = extractWitnessName(header);
-  const date = extractDate(header);
+  const preambleLines = extractPreambleLines(rawTranscript);
+  const header = extractHeader(preambleLines);
+  const witnessName = extractWitnessName(preambleLines);
+  const date = extractDate(preambleLines);
 
   if (!witnessName) {
     degradedModes.push(`normalizer-${depositionId.toLowerCase()}-missing-witness`);

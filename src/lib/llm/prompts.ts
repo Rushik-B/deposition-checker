@@ -59,6 +59,7 @@ Rules:
 - Only keep pairs that are materially about the SAME specific event, action, or relationship.
 - Pay close attention to the date references. If claimA refers to one calendar date (e.g. May 4th) and claimB refers to a different date (e.g. October 7th), they are almost certainly about different events — REJECT the pair unless there is overwhelming evidence they describe the same thing.
 - Prefer concrete story changes over vague thematic similarity. Two claims about "Travel" on different dates are NOT contradictions.
+- When claims share specific named entities (a person, object, or place), they likely describe the same subject — keep the pair for downstream classification even if the topic labels differ.
 - If the deterministic reasons include "date conflict (different calendar dates)", treat that as a strong signal to reject unless entities and context clearly link the same event.
 - False positives can stay in the candidate list if they still need downstream classification.
 - Do not create new pairs. Choose from the provided pair ids only.`;

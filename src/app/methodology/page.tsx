@@ -20,7 +20,7 @@ import {
 export const metadata: Metadata = {
   title: 'Methodology | Contradiction Detector',
   description:
-    'A full explanation of the current contradiction detection pipeline, including normalization, claim extraction, matching, classification, confidence scoring, and fallback behavior.',
+    'A readable explanation of the current contradiction detection pipeline, including architecture rationale, date-aware matching, deterministic scoring, and graceful fallback behavior.',
 };
 
 // --- DATA CONSTANTS (Preserved from your original file) ---
@@ -46,22 +46,22 @@ const TOP_METRICS = [
   {
     label: 'Pipeline stages',
     value: '5',
-    detail: 'Normalize, extract, match, classify, score.',
+    detail: 'Normalize, extract, match, classify, then score.',
   },
   {
-    label: 'Turn chunk window',
-    value: '40',
-    detail: 'Chunks overlap by 5 turns before extraction.',
+    label: 'Chunk window',
+    value: '40 / 5',
+    detail: '40-turn windows with 5-turn overlap for extraction.',
   },
   {
     label: 'Token guard',
     value: '~12k',
-    detail: 'Oversized extraction chunks are split again.',
+    detail: 'Oversized extraction chunks are recursively split.',
   },
   {
     label: 'Candidate cap',
     value: '90',
-    detail: 'Matcher keeps only highest-overlap pairs.',
+    detail: 'Only the highest-signal candidate pairs move forward.',
   },
 ];
 
@@ -72,11 +72,11 @@ const PIPELINE_STEPS: PipelineStep[] = [
     title: 'Normalize transcripts',
     icon: Workflow,
     summary:
-      'Raw deposition text is converted into structured witness turns and metadata that downstream stages can compare deterministically.',
+      'Raw deposition text is converted into structured turns and metadata so every later stage can compare testimony in a stable, auditable format.',
     details: [
-      'The first non-empty line becomes the header, then regex extraction attempts to pull the witness name and deposition date.',
-      'Question and answer lines are stitched into chronological Q/A turns while preserving turn index and source line ranges.',
-      'If no usable turns are found, the system records degraded mode and falls back to one synthetic unstructured turn.',
+      'The normalizer reads the preamble before the first Q/A pair, uses it to recover the document header, and attempts to extract the witness name and deposition date.',
+      'Multi-line questions and answers are stitched back together into chronological turns with preserved turn indices and source line ranges.',
+      'If parsing fails, the system records degraded mode and falls back to one synthetic unstructured turn so the run still completes instead of dying early.',
     ],
     outputs: ['header', 'witnessName', 'date', 'turns[]', 'degradedModes[]'],
   },
@@ -86,17 +86,18 @@ const PIPELINE_STEPS: PipelineStep[] = [
     title: 'Extract claims',
     icon: FileSearch,
     summary:
-      'Each witness answer is distilled into atomic factual claims with reusable comparison signals attached.',
+      'Each answer is split into atomic factual claims so downstream matching compares smaller units of testimony instead of entire paragraphs.',
     details: [
-      'Turns are chunked in sliding windows so structured extraction can run in bounded prompt sizes.',
-      'With a configured analysis model, the app asks for structured claim objects and repairs malformed output when needed.',
-      'Without a model, it falls back to heuristic sentence splitting plus rule-based polarity, topic, entity, time, hedge, self-correction, and specificity inference.',
+      'Turns are chunked into 40-turn sliding windows with 5-turn overlap, then guarded against a roughly 12k-token budget by splitting oversized chunks again.',
+      'When an analysis model is configured, the app requests strict structured claim objects and can repair malformed output before continuing.',
+      'If no model is available, or a chunk fails, the extractor falls back to sentence-level heuristics and infers topic, entities, time refs, date refs, polarity, specificity, hedges, and self-correction signals.',
     ],
     outputs: [
       'claimText',
       'topic',
       'entities[]',
       'timeRefs[]',
+      'dateRefs[]',
       'polarity',
       'specificity',
       'hedges[]',
@@ -110,11 +111,11 @@ const PIPELINE_STEPS: PipelineStep[] = [
     title: 'Match candidate pairs',
     icon: Filter,
     summary:
-      'The matcher aggressively narrows the search space so only plausibly conflicting claims move forward.',
+      'The matcher aggressively narrows the search space so classification only sees pairs that have a real chance of being about the same event.',
     details: [
-      'Every A/B claim combination gets a deterministic prefilter based on topic overlap, entity overlap, temporal tension, or exact topic equality.',
-      'Pairs are scored with a mixed topic score that combines topic name agreement, entity Jaccard overlap, and keyword Jaccard overlap.',
-      'The matcher sorts by overlap, caps the list at 90 pairs, then either lets the model choose plausible contradictions or falls back to deterministic selection.',
+      'Every A/B claim combination goes through a deterministic prefilter that considers topic overlap, entity overlap, temporal tension, shared dates, polarity opposition, and exact topic equality.',
+      'Conflicting calendar dates act as an anti-signal: if both claims point to different dates and there is no stronger tie, the pair is dropped as probably describing different events.',
+      'Remaining pairs are ranked, capped at 90, then either sent to the model in batches of 30 for final selection or reduced through deterministic strong-match rules.',
     ],
     outputs: ['candidate pairs', 'matchReasons[]', 'overlapScore', 'degradedModes[]'],
   },
@@ -124,11 +125,11 @@ const PIPELINE_STEPS: PipelineStep[] = [
     title: 'Classify contradiction type',
     icon: ShieldAlert,
     summary:
-      'Each candidate is labeled as direct, inferential, or likely false positive before surfacing decisions are made.',
+      'Each candidate is labeled as direct, inferential, or likely false positive so the UI can show both the contradiction type and the reasoning behind it.',
     details: [
-      'The preferred path is structured classification with reasoning, conflicting dimension, and a `shouldSurface` decision.',
-      'If the model is unavailable or fails, heuristics handle known patterns such as scope narrowing, direct yes/no reversals, and temporal tension.',
-      'Low-alignment pairs can be suppressed entirely so the score stage focuses on findings worth review.',
+      'The preferred path is structured classification that returns contradiction type, short reasoning, conflicting dimension, and a `shouldSurface` decision.',
+      'If the model is unavailable or fails, heuristics still catch useful patterns such as scope narrowing, direct yes/no reversals, known acquaintance conflicts, and timeline tension.',
+      'Weakly aligned pairs can be suppressed here so the scoring stage spends time only on findings that are actually worth a reviewer seeing.',
     ],
     outputs: ['type', 'reasoning', 'conflictingDimension', 'shouldSurface'],
   },
@@ -138,11 +139,11 @@ const PIPELINE_STEPS: PipelineStep[] = [
     title: 'Score and rank contradictions',
     icon: Sigma,
     summary:
-      'Surfaced contradictions receive a weighted confidence score and severity label, then are sorted strongest-first.',
+      'Surfaced contradictions receive a deterministic confidence score, severity tier, and final ranking so the strongest findings rise to the top first.',
     details: [
-      'Base scores differ by contradiction type, then deterministic utility scores push confidence up or down.',
-      'Topic overlap, specificity, and temporal conflict increase confidence; hedging, self-correction, and long date gaps decrease it.',
-      'The raw score is clamped into the range 0.01 to 0.99, converted into severity buckets, and sorted descending.',
+      'Base scores differ by contradiction type, then fixed weighted signals push confidence up or down in a fully explainable way.',
+      'Topic alignment, specificity, and temporal conflict increase confidence; hedging, self-correction, deposition gap, and asymmetric specificity reduce it.',
+      'The raw score is clamped into the range 0.01 to 0.99, labeled by severity, sorted descending, and event-level duplicates are collapsed to the highest-confidence finding.',
     ],
     outputs: ['confidence', 'severity', 'scoreBreakdown', 'ranked contradictions[]'],
   },
@@ -158,6 +159,7 @@ const CLAIM_FIELDS = [
   'topic',
   'entities',
   'timeRefs',
+  'dateRefs',
   'polarity',
   'specificity',
   'hedges',
@@ -166,16 +168,17 @@ const CLAIM_FIELDS = [
 ];
 
 const MATCHING_FACTS = [
-  'Prefilter threshold: keep a pair if topic overlap is at least 0.15, or if it shares entities, shows temporal tension, or has the same topic.',
-  'Strong deterministic fallback: keep the pair if overlap is at least 0.32 or it has a strong reason such as shared topic or shared entities.',
+  'Prefilter threshold: keep a pair if topic overlap is at least 0.15, or if it shares entities, dates, temporal tension, polarity opposition, or the same topic.',
+  'Date anti-signal: if both claims point to different calendar dates and there is no stronger tie, the pair is dropped before classification.',
+  'Strong deterministic fallback: keep the pair if overlap is at least 0.32 or it has a strong reason such as shared topic, shared entities, shared date refs, or polarity opposition.',
   'Batch size for model-assisted matching: 30 candidate pairs per structured output call.',
-  'Top reasons shown to the reviewer come from shared topic, entity overlap, temporal tension, and overall topic overlap.',
+  'Top reasons shown to the reviewer come from shared topic, entity overlap, shared date refs, polarity opposition, temporal tension, and overall topic overlap.',
 ];
 
 const CLASSIFICATION_TYPES = [
   {
     label: 'Direct',
-    tone: 'A factual reversal, such as different yes/no answers or a clear statement that one deposition contradicts later.',
+    tone: 'A factual reversal, such as incompatible yes/no answers or two statements that cannot both be true about the same event.',
     examples: [
       'Claim polarity differs on the same topic with topic overlap of at least 0.30.',
       'Denying familiarity with Daniel Cho in one deposition and later admitting prior awareness.',
@@ -183,7 +186,7 @@ const CLASSIFICATION_TYPES = [
   },
   {
     label: 'Inferential',
-    tone: 'The contradiction is not an explicit negation, but timing or context still creates real evidentiary tension.',
+    tone: 'The contradiction is not a literal negation, but timing or context still creates meaningful evidentiary tension.',
     examples: [
       'Temporal conflict of at least 0.45 plus topic overlap of at least 0.20.',
       'Useful for statements that imply different timelines without using opposite wording.',
@@ -191,7 +194,7 @@ const CLASSIFICATION_TYPES = [
   },
   {
     label: 'False Positive',
-    tone: 'A mismatch that is likely noise, ambiguity, narrowed scope, or a self-corrected answer.',
+    tone: 'A mismatch that is likely noise, ambiguity, narrowed scope, or a self-corrected answer rather than a contradiction worth heavy weight.',
     examples: [
       'Scope-narrowing example: a warehouse denial versus later testimony about the surrounding area.',
       'Low topic alignment can be suppressed outright when overlap drops below 0.20.',
@@ -226,7 +229,7 @@ const SCORE_FACTORS: ScoreFactor[] = [
   },
   {
     label: 'Hedge penalty',
-    weight: '-0.16',
+    weight: '-0.25',
     direction: 'Reduces confidence',
     note: 'Language like “I do not remember,” “maybe,” or “around” weakens certainty.',
   },
@@ -242,6 +245,12 @@ const SCORE_FACTORS: ScoreFactor[] = [
     direction: 'Reduces confidence',
     note: 'The penalty scales with the days between depositions, capped at one year.',
   },
+  {
+    label: 'Asymmetric specificity penalty',
+    weight: '-0.12',
+    direction: 'Reduces confidence',
+    note: 'Exact-versus-approximate pairings are downweighted because they can reflect ordinary memory variance rather than a real contradiction.',
+  },
 ];
 
 const RELIABILITY_NOTES = [
@@ -251,6 +260,7 @@ const RELIABILITY_NOTES = [
   'If no analysis model is configured, extraction, matching, and classification all drop to deterministic or heuristic paths.',
   'Repair-pass flags indicate the model returned malformed structured output that required cleanup before use.',
   'If the matcher reaches the 90-pair cap, the run explicitly records that the candidate ceiling was hit.',
+  'After scoring, event-level deduplication keeps the highest-confidence finding when multiple contradictions describe the same underlying event.',
 ];
 
 const PAGE_LINKS = [
@@ -293,8 +303,8 @@ export default function MethodologyDocs() {
               <h1 className="text-4xl font-extrabold tracking-tight text-foreground sm:text-5xl">
                 Contradiction Detection Methodology
               </h1>
-              <p className="text-lg font-medium leading-8 text-muted-foreground">
-                This document traces the live analytical pipeline from transcript parsing through scoring. It outlines the exact thresholds, fallback paths, and formulas the detector utilizes in production.
+              <p className="text-lg font-medium leading-8 text-muted-foreground sm:text-xl">
+                This page explains the live pipeline the app runs today, from transcript normalization through contradiction ranking. It is designed to make the architectural choices easy to explain: why claims are extracted before comparison, why matching is date-aware, and why final confidence stays deterministic even when an LLM participates upstream.
               </p>
             </div>
 
@@ -304,7 +314,7 @@ export default function MethodologyDocs() {
                 <div key={metric.label} className="flex flex-col gap-1 pr-6 border-l-2 border-primary/20 pl-4 lg:border-l-0 lg:pl-0 lg:border-r lg:last:border-r-0 lg:border-border">
                   <dt className="text-sm font-semibold uppercase tracking-wider text-muted-foreground">{metric.label}</dt>
                   <dd className="text-2xl font-extrabold tracking-tight text-foreground">{metric.value}</dd>
-                  <dd className="text-sm font-normal text-muted-foreground mt-1">{metric.detail}</dd>
+                  <dd className="mt-1 text-sm font-medium leading-6 text-muted-foreground">{metric.detail}</dd>
                 </div>
               ))}
             </dl>
@@ -314,8 +324,8 @@ export default function MethodologyDocs() {
           <section id="pipeline" className="space-y-8 scroll-mt-20">
             <div>
               <h2 className="text-2xl font-bold tracking-tight text-foreground sm:text-3xl">1. End-to-end pipeline</h2>
-              <p className="mt-2 font-medium text-muted-foreground leading-7">
-                The workspace UI compresses progress into broader phases, but the backend engine sequentially executes these five distinct stages.
+              <p className="mt-3 text-base font-medium text-muted-foreground leading-7">
+                The UI compresses analysis into a few progress states, but the backend deliberately separates the work into five stages so each phase can be debugged, explained, and degraded independently.
               </p>
             </div>
 
@@ -329,9 +339,9 @@ export default function MethodologyDocs() {
                     </span>
                     <div className="flex flex-col gap-4">
                       <div>
-                        <div className="text-xs font-mono font-semibold uppercase tracking-wider text-muted-foreground mb-1">STAGE {step.stage}</div>
-                        <h3 className="text-xl font-bold text-foreground">{step.title}</h3>
-                        <p className="mt-2 font-medium text-muted-foreground leading-7">{step.summary}</p>
+                        <div className="mb-1 text-xs font-mono font-semibold uppercase tracking-wider text-muted-foreground">STAGE {step.stage}</div>
+                        <h3 className="text-2xl font-extrabold text-foreground">{step.title}</h3>
+                        <p className="mt-2 text-base font-medium text-muted-foreground leading-7">{step.summary}</p>
                       </div>
                       
                       <ul className="list-disc pl-5 space-y-2 text-sm font-medium text-muted-foreground marker:text-border">
@@ -341,7 +351,7 @@ export default function MethodologyDocs() {
                       </ul>
 
                       <div className="flex flex-wrap items-center gap-2 pt-2">
-                        <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground mr-2">OUTPUTS:</span>
+                        <span className="mr-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">OUTPUTS:</span>
                         {step.outputs.map((output) => (
                           <span key={output} className="inline-flex items-center rounded bg-muted px-2 py-0.5 text-xs font-mono font-medium text-muted-foreground border border-border/50">
                             {output}
@@ -361,8 +371,8 @@ export default function MethodologyDocs() {
           <section id="claim-shape" className="space-y-8 scroll-mt-20">
             <div className="max-w-3xl">
               <h2 className="text-2xl font-bold tracking-tight text-foreground sm:text-3xl">2. Standardized claim shape</h2>
-              <p className="mt-2 font-medium text-muted-foreground leading-7">
-                Every extracted statement is normalized into a strict object schema. This enables downstream deterministic logic to compare signals without relying entirely on an LLM.
+              <p className="mt-3 text-base font-medium text-muted-foreground leading-7">
+                Every extracted statement is normalized into a strict schema. That structure is what lets the rest of the pipeline stay deterministic, inspectable, and resistant to prompt drift.
               </p>
             </div>
 
@@ -372,7 +382,7 @@ export default function MethodologyDocs() {
                   <Braces className="mr-2 h-4 w-4 text-muted-foreground" />
                   <span className="text-sm font-mono font-semibold text-muted-foreground">ClaimObject.ts</span>
                 </div>
-                <pre className="p-4 text-sm font-mono font-normal text-foreground overflow-x-auto leading-relaxed">
+                <pre className="overflow-x-auto p-4 text-sm font-mono font-normal leading-relaxed text-foreground">
 {`{
   id: string;
   depositionId: string;
@@ -383,8 +393,9 @@ export default function MethodologyDocs() {
   topic: string;
   entities: string[];
   timeRefs: string[];
-  polarity: 'positive' | 'negative';
-  specificity: 'exact' | 'approx' | 'vague';
+  dateRefs: string[];
+  polarity: 'affirm' | 'deny' | 'uncertain';
+  specificity: 'exact' | 'approximate' | 'vague';
   hedges: string[];
   selfCorrectionSignals: string[];
   keywords: string[];
@@ -400,15 +411,15 @@ export default function MethodologyDocs() {
                 <ul className="space-y-3 text-sm font-medium text-muted-foreground leading-6">
                   <li className="flex gap-3">
                     <BadgeInfo className="h-5 w-5 shrink-0 text-primary" />
-                    <span>Topic inference includes regex rules for whereabouts, sleep timelines, warehouse visits, and vehicle ownership.</span>
+                    <span>Topic inference includes regex rules for whereabouts, sleep timelines, warehouse visits, Daniel Cho acquaintance, and vehicle ownership.</span>
                   </li>
                   <li className="flex gap-3">
                     <BadgeInfo className="h-5 w-5 shrink-0 text-primary" />
-                    <span>Specificity is graded automatically based on the presence of timing language and approximate qualifiers.</span>
+                    <span>Date references are extracted directly and can be inherited from the previous short-answer turn when context clearly carries over.</span>
                   </li>
                   <li className="flex gap-3">
                     <BadgeInfo className="h-5 w-5 shrink-0 text-primary" />
-                    <span>Hedges and self-correction phrases are captured verbatim so scorers can apply calculated penalties.</span>
+                    <span>Specificity, hedges, and self-correction signals are captured explicitly so the scorer can apply transparent penalties instead of hidden judgment.</span>
                   </li>
                 </ul>
               </div>
@@ -421,8 +432,8 @@ export default function MethodologyDocs() {
           <section id="matching" className="space-y-8 scroll-mt-20">
             <div className="max-w-3xl">
               <h2 className="text-2xl font-bold tracking-tight text-foreground sm:text-3xl">3. Matching mechanics</h2>
-              <p className="mt-2 font-medium text-muted-foreground leading-7">
-                Matching utilizes a hybrid of deterministic scoring and model selection. It aggressively narrows the search space to prevent comparing every weakly related claim.
+              <p className="mt-3 text-base font-medium text-muted-foreground leading-7">
+                Matching uses deterministic prefiltering first and model assistance second. The reason for that order is simple: the expensive, subjective step should only look at pairs that already share strong factual signals.
               </p>
             </div>
 
@@ -437,19 +448,19 @@ export default function MethodologyDocs() {
               </div>
 
               <div className="rounded-md border border-border bg-muted/30">
-                <div className="px-4 py-3 border-b border-border bg-muted/50 font-semibold text-sm text-foreground flex items-center gap-2">
+                <div className="flex items-center gap-2 border-b border-border bg-muted/50 px-4 py-3 text-sm font-semibold text-foreground">
                   <Sparkles className="h-4 w-4 text-primary" />
                   Topic Overlap Formula
                 </div>
                 <div className="p-4">
-                  <pre className="text-xs font-mono font-normal text-foreground overflow-x-auto leading-loose">
+                  <pre className="overflow-x-auto text-xs font-mono font-normal leading-loose text-foreground">
 {`topicOverlap = 
   (0.50 * topicMatch) + 
   (0.30 * entityJaccard) + 
   (0.20 * keywordJaccard)`}
                   </pre>
                   <p className="mt-4 text-xs font-normal text-muted-foreground leading-5">
-                    *Entities and keywords use Jaccard similarity after standardizing lowercasing and stripping punctuation.
+                    Entities and keywords use Jaccard similarity after lowercasing and punctuation stripping, then the matcher layers date and polarity boosts on top for ranking.
                   </p>
                 </div>
               </div>
@@ -462,8 +473,8 @@ export default function MethodologyDocs() {
           <section id="classification" className="space-y-8 scroll-mt-20">
             <div className="max-w-3xl">
               <h2 className="text-2xl font-bold tracking-tight text-foreground sm:text-3xl">4. Classification typings</h2>
-              <p className="mt-2 font-medium text-muted-foreground leading-7">
-                Each candidate is labeled to determine what kind of contradiction the reviewer is observing. This stage provides the human-readable reasoning surfaced in the UI.
+              <p className="mt-3 text-base font-medium text-muted-foreground leading-7">
+                Classification is where the pipeline turns structured pair data into reviewer-facing reasoning. This is the stage that answers not just "are these related?" but "why is this worth surfacing?"
               </p>
             </div>
 
@@ -471,14 +482,14 @@ export default function MethodologyDocs() {
               {CLASSIFICATION_TYPES.map((type) => (
                 <div key={type.label} className="flex flex-col rounded-md border border-border p-5 bg-card">
                   <h3 className="text-lg font-bold text-foreground">{type.label}</h3>
-                  <p className="mt-2 text-sm font-medium text-muted-foreground leading-relaxed flex-1">
+                  <p className="mt-2 flex-1 text-sm font-medium text-muted-foreground leading-6">
                     {type.tone}
                   </p>
                   <div className="mt-4 pt-4 border-t border-border">
                     <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Examples</span>
                     <ul className="mt-3 space-y-2">
                       {type.examples.map((ex, i) => (
-                        <li key={i} className="text-xs font-medium text-muted-foreground flex gap-2">
+                        <li key={i} className="flex gap-2 text-xs font-medium text-muted-foreground">
                           <span className="text-primary mt-0.5">•</span>
                           <span className="leading-relaxed">{ex}</span>
                         </li>
@@ -496,8 +507,8 @@ export default function MethodologyDocs() {
           <section id="scoring" className="space-y-8 scroll-mt-20">
             <div className="max-w-3xl">
               <h2 className="text-2xl font-bold tracking-tight text-foreground sm:text-3xl">5. Confidence scoring & severity</h2>
-              <p className="mt-2 font-medium text-muted-foreground leading-7">
-                The score establishes the rank and severity bucket. It relies exclusively on fixed programmatic weights, enabling complete transparency for every score surfaced.
+              <p className="mt-3 text-base font-medium text-muted-foreground leading-7">
+                The final score is intentionally deterministic. That architectural choice matters because it keeps the highest-stakes output, the ranked contradictions shown to a reviewer, explainable directly from code and not from model vibes.
               </p>
             </div>
 
@@ -507,12 +518,12 @@ export default function MethodologyDocs() {
                 <span className="text-xs font-normal text-muted-foreground">confidence = clamp(rawScore, 0.01, 0.99)</span>
               </div>
               <div className="overflow-x-auto">
-                <table className="w-full text-left text-sm border-collapse">
+                <table className="w-full border-collapse text-left text-sm">
                   <thead>
                     <tr className="border-b border-border bg-muted/20">
                       <th className="p-4 font-semibold text-muted-foreground whitespace-nowrap">Factor</th>
                       <th className="p-4 font-semibold text-muted-foreground whitespace-nowrap">Weight</th>
-                      <th className="p-4 font-semibold text-muted-foreground min-w-[300px]">Description</th>
+                      <th className="min-w-[300px] p-4 font-semibold text-muted-foreground">Description</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border">
@@ -522,7 +533,7 @@ export default function MethodologyDocs() {
                           {factor.label}
                         </td>
                         <td className="p-4 whitespace-nowrap">
-                          <span className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold font-mono ${
+                          <span className={`inline-flex items-center rounded px-2 py-0.5 text-xs font-semibold font-mono ${
                             factor.direction === 'Boosts confidence' ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400' : 
                             factor.direction === 'Reduces confidence' ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400' :
                             'bg-muted text-muted-foreground'
@@ -543,11 +554,11 @@ export default function MethodologyDocs() {
             <div className="flex flex-wrap gap-4 mt-4">
               <div className="flex items-center gap-3 border border-border rounded px-4 py-2 bg-muted/20">
                 <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Severity Tiers:</span>
-                <span className="text-sm font-mono text-rose-600 dark:text-rose-400">HIGH &ge; 0.78</span>
+                <span className="text-sm font-mono font-medium text-rose-600 dark:text-rose-400">HIGH &ge; 0.78</span>
                 <span className="text-muted-foreground">/</span>
-                <span className="text-sm font-mono text-amber-600 dark:text-amber-400">MEDIUM &ge; 0.52</span>
+                <span className="text-sm font-mono font-medium text-amber-600 dark:text-amber-400">MEDIUM &ge; 0.52</span>
                 <span className="text-muted-foreground">/</span>
-                <span className="text-sm font-mono text-blue-600 dark:text-blue-400">LOW &lt; 0.52</span>
+                <span className="text-sm font-mono font-medium text-blue-600 dark:text-blue-400">LOW &lt; 0.52</span>
               </div>
             </div>
           </section>
@@ -558,8 +569,8 @@ export default function MethodologyDocs() {
           <section id="reliability" className="space-y-6 scroll-mt-20">
             <div className="max-w-3xl">
               <h2 className="text-2xl font-bold tracking-tight text-foreground sm:text-3xl">6. Fallbacks & safety</h2>
-              <p className="mt-2 font-medium text-muted-foreground leading-7">
-                The architecture is designed to degrade gracefully. Fallback logic guarantees processing continues even if structural parsers or external models fail.
+              <p className="mt-3 text-base font-medium text-muted-foreground leading-7">
+                The architecture is designed to degrade gracefully. That is intentional: an analysis tool for messy transcripts is more useful when it returns a transparent lower-confidence result than when it crashes on imperfect input.
               </p>
             </div>
 
@@ -591,12 +602,12 @@ export default function MethodologyDocs() {
             </nav>
             
             <div className="mt-8 rounded-md bg-muted/30 p-4 border border-border">
-              <h5 className="text-xs font-bold uppercase tracking-wider text-foreground mb-2 flex items-center gap-2">
+              <h5 className="mb-2 flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-foreground">
                 <CheckCircle2 className="h-4 w-4 text-primary" />
                 Transparency
               </h5>
               <p className="text-xs font-normal text-muted-foreground leading-relaxed">
-                You can explain every surfaced confidence score directly from the code, even when an LLM participated earlier in the pipeline.
+                You can explain every surfaced confidence score directly from code, even when an LLM participated earlier in extraction, matching, or classification.
               </p>
             </div>
           </div>
